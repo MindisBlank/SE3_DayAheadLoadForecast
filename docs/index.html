@@ -18,6 +18,7 @@
     --actual: #0b0b0b;
     --series-1: #2a78d6;   /* model    */
     --series-2: #eb6834;   /* baseline */
+    --series-3: #1a7f5a;   /* Svenska kraftnat */
     --future: #eeedea;
     --good: #0f7b3e;
   }
@@ -34,6 +35,7 @@
       --actual: #f2f1ec;
       --series-1: #3987e5;
       --series-2: #d95926;
+      --series-3: #2fa37a;
       --future: #232322;
       --good: #4cc27f;
     }
@@ -42,7 +44,7 @@
     color-scheme: dark;
     --surface-0: #111110; --surface-1: #1a1a19; --border: #2e2e2c; --grid: #262624;
     --text-primary: #ffffff; --text-secondary: #c3c2b7; --text-muted: #8f8e86;
-    --actual: #f2f1ec; --series-1: #3987e5; --series-2: #d95926; --future: #232322; --good: #4cc27f;
+    --actual: #f2f1ec; --series-1: #3987e5; --series-2: #d95926; --series-3: #2fa37a; --future: #232322; --good: #4cc27f;
   }
 
   * { box-sizing: border-box; }
@@ -108,7 +110,7 @@
 <body>
 <main>
   <h1>SE3 day-ahead load forecast</h1>
-  <p class="lede">Every morning an unattended job publishes tomorrow's hourly electricity load forecast for Swedish bidding zone SE3, then scores it against what actually happened. The comparison is a naive baseline: the same hour one week earlier.</p>
+  <p class="lede">Every morning an unattended job publishes tomorrow's hourly electricity load forecast for Swedish bidding zone SE3, then scores it against what actually happened, next to Svenska kraftnät's own forecast for the same hours and a naive baseline (the same hour one week earlier).</p>
   <p class="meta" id="meta">Loading…</p>
 
   <section class="tiles" id="tiles"></section>
@@ -120,6 +122,7 @@
       <span><i class="key" style="border-color:var(--actual)"></i>Actual</span>
       <span><i class="key" style="border-color:var(--series-1)"></i>Model (LightGBM)</span>
       <span><i class="swatch"></i>Model 80 % range (P10–P90)</span>
+      <span><i class="key" style="border-color:var(--series-3)"></i>Svenska kraftnät</span>
       <span><i class="key dashed" style="border-color:var(--series-2)"></i>Baseline (last week)</span>
     </div>
     <div class="chart" id="c-load"></div>
@@ -311,9 +314,20 @@
 
       tiles.innerHTML =
         tile("Model MAE, last 7 days", `${fmtMW(s.mae_model_7d)} <small>MW</small>`, `all days: ${fmtMW(s.mae_model_all)} MW`) +
-        tile("Baseline MAE, last 7 days", `${fmtMW(s.mae_baseline_7d)} <small>MW</small>`,
-          `all days: ${fmtMW(s.mae_baseline_all)} MW` +
-          (imp > 0 ? ` · model <b class="good">${imp.toFixed(0)} %</b> better` : "")) +
+        // The benchmark that means something. Compared over the days the TSO forecast
+        // covers in full, with the model recomputed over exactly those days, never all days.
+        (s.tso_days
+          ? tile("Svenska kraftnät MAE, last 7 days", `${fmtMW(s.mae_tso_7d)} <small>MW</small>`,
+              `all days: ${fmtMW(s.mae_tso_all)} MW over ${s.tso_days} d` +
+              (() => {
+                const g = (s.mae_model_vs_tso / s.mae_tso_all - 1) * 100;
+                const cls = g <= 0 ? "good" : "";
+                return ` · this model <b class="${cls}">${g > 0 ? "+" : ""}${g.toFixed(0)} %</b>`;
+              })() +
+              `<br>naive baseline: ${fmtMW(s.mae_baseline_all)} MW`)
+          : tile("Baseline MAE, last 7 days", `${fmtMW(s.mae_baseline_7d)} <small>MW</small>`,
+              `all days: ${fmtMW(s.mae_baseline_all)} MW` +
+              (imp > 0 ? ` · model <b class="good">${imp.toFixed(0)} %</b> better` : ""))) +
         tile("Model MAPE, last 7 days", `${mape7 == null ? "–" : mape7.toFixed(2)} <small>%</small>`,
           `all days: ${pct(mapeAll)}` + (ver && mapeVer != null ? ` · ${ver}: ${pct(mapeVer)}` : "")) +
         tile("Days scored", `${s.days_scored}`, `${s.first_day} → ${s.last_day} · ${s.fallback_days} fallback` +
@@ -331,10 +345,11 @@
     const xTicks = dates.map(d => hourly.find(r => r.target_date === d).x);
     lineChart(document.getElementById("c-load"), hourly, [
       { key: "baseline_mw", label: "Baseline", color: "--series-2", dash: true },
+      { key: "tso_mw", label: "Svenska kraftnät", color: "--series-3", width: 1.5 },
       { key: "forecast_mw", label: "Model", color: "--series-1" },
       { key: "actual_mw", label: "Actual", color: "--actual", width: 2 },
     ], {
-      aria: "Hourly SE3 load: actual, model forecast and baseline over the last 14 days and tomorrow",
+      aria: "Hourly SE3 load: actual, this model's forecast, Svenska kraftnät's forecast and a naive baseline, over the last 14 days and tomorrow",
       shadeFrom: unknown ? unknown.x : null, xTicks,
       band: { lo: "p10_mw", hi: "p90_mw", color: "--series-1" },
       tipExtra: r =>
@@ -357,8 +372,9 @@
     });
 
     table(document.getElementById("t-daily"),
-      [{ t: "Date", l: 1 }, { t: "Version", l: 1 }, { t: "Before gate closure", l: 1 }, { t: "Hours" }, { t: "MAE model" }, { t: "MAE baseline" }, { t: "MAPE model" }, { t: "MAPE baseline" }, { t: "Bias model" }, { t: "In 80 % range" }],
-      [...(data.daily || [])].reverse().map(r => [r.date, r.model_version || "v1", r.before_gate_closure == null ? "–" : (r.before_gate_closure ? "yes" : "no"), r.hours, fmtMW(r.mae_model), fmtMW(r.mae_baseline),
+      [{ t: "Date", l: 1 }, { t: "Version", l: 1 }, { t: "Before gate closure", l: 1 }, { t: "Hours" }, { t: "MAE model" }, { t: "MAE Sv. kraftnät" }, { t: "MAE baseline" }, { t: "MAPE model" }, { t: "MAPE baseline" }, { t: "Bias model" }, { t: "In 80 % range" }],
+      [...(data.daily || [])].reverse().map(r => [r.date, r.model_version || "v1", r.before_gate_closure == null ? "–" : (r.before_gate_closure ? "yes" : "no"), r.hours, fmtMW(r.mae_model),
+        r.mae_tso == null ? "–" : fmtMW(r.mae_tso), fmtMW(r.mae_baseline),
         r.mape_model.toFixed(2) + " %", r.mape_baseline.toFixed(2) + " %", (r.bias_model > 0 ? "+" : "") + fmtMW(r.bias_model),
         r.range_coverage == null ? "–" : r.range_coverage.toFixed(0) + " %"]));
 

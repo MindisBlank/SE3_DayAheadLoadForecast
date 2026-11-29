@@ -158,6 +158,27 @@ def extra_weather() -> pd.DataFrame:
     return pd.DataFrame(out)
 
 
+TSO_FILE = DATA_DIR / "tso_forecast_se3.csv"
+
+
+def read_tso_archive() -> pd.Series:
+    """Svenska kraftnat's archived day-ahead forecast, hourly and UTC.
+
+    Empty series when the file is missing or holds no rows, so a first run and a run after
+    an empty fetch both behave. Timestamps are localised if the file was written without a
+    zone, because tz_convert raises on naive input and an empty CSV always reads back naive.
+    """
+    if not TSO_FILE.exists():
+        return pd.Series(dtype=float, name="tso_mw",
+                         index=pd.DatetimeIndex([], tz="UTC", name="time_utc"))
+    s = pd.read_csv(TSO_FILE, parse_dates=["time_utc"], index_col="time_utc")["tso_mw"]
+    idx = pd.DatetimeIndex(s.index)
+    s.index = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
+    s.index.name = "time_utc"
+    s.name = "tso_mw"
+    return s.sort_index()
+
+
 def temperature(source: str = "regional") -> pd.Series:
     """The temperature series a model version trains on: 'regional' (v2) or 'stockholm' (v1)."""
     if source == "stockholm":

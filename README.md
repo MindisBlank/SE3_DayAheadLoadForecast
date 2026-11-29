@@ -1,6 +1,6 @@
 # SE3 Day-Ahead Load Forecast
 
-A day-ahead hourly electricity load forecast for bidding zone SE3 that runs unattended every day, publishes its prediction before the fact, and records its own error against what actually happened.
+A day-ahead hourly electricity load forecast for bidding zone SE3 that runs unattended every day, publishes its prediction before the fact, and records its own error against what actually happened, alongside Svenska kraftnät's own forecast for the same hours.
 
 **Live page:** https://mindisblank.github.io/SE3_DayAheadLoadForecast/
 
@@ -19,6 +19,8 @@ Running since 18 September 2026, scored through 25 November 2026 – 67 days. Ro
 | 14 Oct – 25 Nov | **v3** | 39 | 269 MW | 651 MW | **2.55 %** | **37 of 39** | **−38 MW** | 78.0 % |
 | fallback days | baseline | 2 | 685 MW | 685 MW | 6.66 % | 0 of 2 | −233 MW | – |
 
+The "baseline" column throughout is the seasonal-naive reference (same hour last week). It is a sanity floor, not a standard; see **Against Svenska kraftnät** below for the comparison that matters.
+
 **v3 did what it was built to do.** Mean bias fell from −189 MW to −38 MW, a five-fold reduction, and the applied shift ranged from −150 to +117 MW across 40 runs – so it is genuinely tracking the bias in both directions, not a constant adder wearing a filter's clothes. MAPE improved from 2.76 % to 2.55 % even though v3 has run through the harder half of the year.
 
 Raw MAE went *up* (249 → 269 MW) and that is seasonal, not a regression: the naive baseline over the same shift went from 441 to 651 MW, because November load swings far more week to week than October's does. The model's margin over the baseline widened from 1.8× to 2.4×.
@@ -26,6 +28,43 @@ Raw MAE went *up* (249 → 269 MW) and that is seasonal, not a regression: the n
 Two things are going the wrong way and are written up under **Open problems** below: the 80 % range is now slightly *too narrow* rather than too wide, and it collapses on exactly the days the model misses worst. Scores are kept per version, so versions are never mixed.
 
 **The honest caveat on all of this:** 18 of 69 published forecasts were issued before the day-ahead gate closure – better than the 4 of 19 reported in October, only because winter gate closure is 11:00 UTC instead of 10:00 and buys an extra hour against GitHub's queue delay. The rest were published before the day they predict, so the track record is real, but too late to have been bid into the market. That is a limitation of free hosted cron rather than of the model, and it is written up in full under Incidents.
+
+### Against Svenska kraftnät
+
+The seasonal-naive baseline above says whether the model does anything at all. It is a floor, not a standard: over the same hours it is 2.6 times the error of the TSO's own forecast. The benchmark that means something is Svenska kraftnät, who forecast this exact zone operationally, with metered feeds, outage schedules and commercial weather data that none of this project has access to.
+
+The daily job now fetches their published forecast alongside the actual load and scores it automatically, so this comparison stays current instead of being a snapshot. It appears per day in [`scores/daily.csv`](scores/daily.csv) and as a third line on the live page. `python src/compare_tso.py --live` runs the same comparison ad hoc with the fair-subset breakdown.
+
+Two rules keep the comparison honest. A day gets TSO figures only if their forecast covers **every** one of its hours, so the two are never scored over different hours; and when a day is missing from their archive the model's own figure for that day is excluded from the side-by-side too. The archive keeps the **first** value seen for an hour and never overwrites it: ENTSO-E revises, and absorbing a revision would quietly improve the benchmark's score after the fact, which is exactly what this project refuses to do with its own forecasts.
+
+| 18 Sep to 28 Nov 2026 | Seasonal naive | **Svenska kraftnät** | This model |
+|---|---|---|---|
+| MAE, all 1,670 published hours | 557.9 MW | **213.5 MW** | 270.3 MW |
+| MAPE | 5.52 % | **2.17 %** | 2.72 % |
+| Bias | −399.0 MW | −59.1 MW | −90.8 MW |
+
+**The model is 26.6 % behind the TSO.** That is the honest headline, and it is the number to quote.
+
+Three things make it more interesting than that one figure suggests.
+
+**The comparison is not flattered by timing.** Most of these forecasts were issued after the day-ahead gate closure, while the TSO publishes before it, so on those days this model held fresher SMHI weather than they did. That should bias the comparison in our favour. It does not: restricted to the 18 days issued before gate closure, where neither side has an information advantage, the gap is 26.4 % against 26.6 % overall. The extra hours of weather data are worth almost nothing, which is itself a useful result.
+
+| Fair subset: 433 h over 18 days, all issued before gate closure | Seasonal naive | Svenska kraftnät | This model |
+|---|---|---|---|
+| MAE | 412.3 MW | **193.3 MW** | 244.4 MW |
+| MAPE | 4.60 % | **2.14 %** | 2.71 % |
+| Bias | −70.9 MW | −89.1 MW | **−35.1 MW** |
+
+**On that fair subset this model is less biased than the TSO**, −35.1 MW against their −89.1 MW. Svenska kraftnät under-forecast SE3 too, by more than this model does. The v3 bias filter is the reason, and it is the one dimension where a hobby project on public data is ahead of the operator.
+
+**v3 closed the gap against the TSO, not just against the baseline.** Measured per version, against a benchmark that has no knowledge of this project:
+
+| Version | Days | This model | Svenska kraftnät | Gap |
+|---|---|---|---|---|
+| v2 | 22 | 248.8 MW | 198.8 MW | +25.2 % |
+| **v3** | 42 | 266.5 MW | 225.4 MW | **+18.2 %** |
+
+The TSO's own error rose 13 % between those two windows, from 198.8 to 225.4 MW. November is harder for them as well, which independently confirms that the rise in this model's raw MAE over the same period was the season and not a regression.
 
 ### Backtest
 
@@ -63,6 +102,7 @@ Caveats: the range is slightly too wide in winter (84–93 % held) and too narro
 | Step | Script | What it does |
 |---|---|---|
 | 1 | `src/fetch.py --update` | Pulls SE3 actual total load from ENTSO-E, re-fetching the last 3 days to pick up late corrections |
+| 1b | `src/fetch.py --tso` | Pulls Svenska kraftnät's own day-ahead forecast for SE3 into `data/tso_forecast_se3.csv`, first value seen per hour kept |
 | 2 | `src/fetch_weather.py` | Pulls observed hourly temperature from SMHI for the 9 regional stations in [`data/regional_stations.csv`](data/regional_stations.csv), plus wind, cloud cover, humidity and precipitation for the stations in [`data/wx_stations.csv`](data/wx_stations.csv) |
 | 3 | `src/forecast.py` | Fetches SMHI SNOW1g point forecasts (all five variables) for the 9 cities, retrains LightGBM on all history, applies the bias correction, and writes `forecasts/<date>.csv` |
 | 4 | `src/score.py` | Rebuilds `scores/` from all published forecasts and writes `docs/data.json` for the live page |
@@ -201,9 +241,9 @@ The four worst v3 days are all under-forecasts on steeply rising load, and the w
 | 24 Nov | **−689 MW** | +587 MW | +0.54 °C |
 | 15 Nov | **+411 MW** | −395 MW | −0.35 °C |
 
-SMHI was accurate to within 0.55 °C every time, so this is not a weather miss. It is the load lags: `load_lag_48` and `load_lag_168` carry about 64 % of the model's gain between them, and during a seasonal ramp a two-day-old and a week-old load reading are both systematically too low. The model inherits that lag. The last row is the same mechanism in reverse — when load falls back, it over-forecasts.
+SMHI was accurate to within 0.55 °C every time, so this is not a weather miss. It is the load lags: `load_lag_48` and `load_lag_168` carry about 64 % of the model's gain between them, and during a seasonal ramp a two-day-old and a week-old load reading are both systematically too low. The model inherits that lag. The last row is the same mechanism in reverse: when load falls back, it over-forecasts.
 
-The bias filter actively hurts here. On 12 and 13 November it applied **+117 MW** — pushing the forecast *down* — while the model was already 580 to 864 MW short, because it was still reacting to the +197 MW over-forecast of 11 November. The filter assumes the bias is a slowly-moving level offset. In a ramp the error alternates sign with the day-over-day change, and a 3-day median chases it one step behind. It is a net win over 39 days (bias −189 → −38 MW) and a liability on the handful of days that dominate the error.
+The bias filter actively hurts here. On 12 and 13 November it applied **+117 MW**, pushing the forecast *down*, while the model was already 580 to 864 MW short, because it was still reacting to the +197 MW over-forecast of 11 November. The filter assumes the bias is a slowly-moving level offset. In a ramp the error alternates sign with the day-over-day change, and a 3-day median chases it one step behind. It is a net win over 39 days (bias −189 → −38 MW) and a liability on the handful of days that dominate the error.
 
 Both problems point the same way: the model has no notion of the recent *trajectory* of load, only of its level 48 and 168 hours ago. That is the thing a v4 should address, and it is a better argument for a sequence model than "try deep learning" is.
 
@@ -233,15 +273,15 @@ What happened is that actual load spiked to **12,008 MW at 11:00 local**, agains
 
 No code change: nothing in the pipeline failed and nothing would have predicted it. It is recorded here because a single day moved the 19-day average by 25 MW, and the headline numbers above show the record with and without it. The 80 % range is doing its job by being visibly wrong on a day like this rather than quietly wide enough to swallow it.
 
-**25 Oct 2026: no forecast published at all — a DST bug.** The one day since launch with no prediction on record. On the autumn clock change the job ran three times and logged `exists` every time, having decided the target day was 25 October — the day that had already been published — instead of the 26th.
+**25 Oct 2026: no forecast published at all, a DST bug.** The one day since launch with no prediction on record. On the autumn clock change the job ran three times and logged `exists` every time, having decided the target day was 25 October, the day that had already been published, instead of the 26th.
 
 `target_hours()` derived "tomorrow" as local midnight plus `pd.Timedelta(days=1)`. On a tz-aware timestamp that adds an absolute 24 hours, and the autumn changeover day is 25 hours long, so midnight + 24 h is still 23:00 on the same date. The function's own docstring claimed it handled the 23/25-hour days; `start` and `end` did, because they stepped the date, but the line deriving the date itself did not. The spring changeover was unaffected, which is why eight months of runs and two prior DST tests never caught it.
 
-Fixed by stepping the calendar date (`date() + timedelta(days=1)`). Verified against every changeover from 2025 to 2027, and against two years of simulated daily runs: 730 runs now yield 730 distinct target days with no duplicates and no gaps. Previously this would have dropped one forecast every autumn, silently — the job reported success each time, because publishing nothing is indistinguishable from "already published" in the run log.
+Fixed by stepping the calendar date (`date() + timedelta(days=1)`). Verified against every changeover from 2025 to 2027, and against two years of simulated daily runs: 730 runs now yield 730 distinct target days with no duplicates and no gaps. Previously this would have dropped one forecast every autumn, silently: the job reported success each time, because publishing nothing is indistinguishable from "already published" in the run log.
 
-**27 Oct and 17 Nov 2026: baseline fallbacks on stale load data.** Two days where ENTSO-E had not published enough recent load for the 48-hour lag, so the job fell back to the seasonal-naive baseline, as designed. The 17 November case is unambiguous: load ended 2026-11-15 10:00 UTC at a run 27 hours later. The 27 October case is not — the series reached 2026-10-26 05:00 UTC, which should have covered the lag, so the gap was probably interior rather than a truncated tail, plausibly around the duplicated 02:00 hour of the clock change the day before. The data has since been backfilled by the rolling 3-day re-fetch, so it can no longer be reconstructed.
+**27 Oct and 17 Nov 2026: baseline fallbacks on stale load data.** Two days where ENTSO-E had not published enough recent load for the 48-hour lag, so the job fell back to the seasonal-naive baseline, as designed. The 17 November case is unambiguous: load ended 2026-11-15 10:00 UTC at a run 27 hours later. The 27 October case is not. The series reached 2026-10-26 05:00 UTC, which should have covered the lag, so the gap was probably interior rather than a truncated tail, plausibly around the duplicated 02:00 hour of the clock change the day before. The data has since been backfilled by the rolling 3-day re-fetch, so it can no longer be reconstructed.
 
-That it cannot be reconstructed is itself the finding: the run log recorded only where the series ended, which does not distinguish a short tail from a hole in the middle. The note now names the missing hours and how many of the target day's 24 lack their lag, so the next occurrence is diagnosable from the log alone. No change to the fallback behaviour — it did the right thing both times.
+That it cannot be reconstructed is itself the finding: the run log recorded only where the series ended, which does not distinguish a short tail from a hole in the middle. The note now names the missing hours and how many of the target day's 24 lack their lag, so the next occurrence is diagnosable from the log alone. No change to the fallback behaviour; it did the right thing both times.
 
 _Any other day the job falls back or skips gets a short write-up here: what failed, what the job did, and what changed._
 
@@ -260,6 +300,9 @@ python src/model.py --weather                              # backtest v3 vs base
 python src/experiment.py                                   # compare model variants
 python src/experiment_adaptive.py --ablation                # which weather variable earns its place
 python src/filter_sweep.py                                 # choose the bias filter (minutes, then cached)
+python src/fetch.py --tso --start 2026-09-18 --end 2026-12-01   # one-off: backfill the TSO archive
+python src/fetch.py --tso                                  # daily: extend it
+python src/compare_tso.py --live                           # score against Svenska kraftnat's own forecast
 python src/forecast.py --dry-run                           # tomorrow's forecast, writes nothing
 ```
 

@@ -3,9 +3,18 @@
 Rebuilt from scratch on every run from the immutable files in forecasts/, so the
 scores can always be reproduced and a crashed run never leaves a half-written table.
 
+Two references are scored alongside the model:
+    seasonal naive   same hour last week. A floor: it says whether the model does anything.
+    Svenska kraftnat their own published day-ahead forecast for SE3, from data/tso_forecast_se3.csv
+                     (see fetch.py --tso). This is the benchmark that means something.
+
+A day gets TSO figures only if the TSO forecast covers every one of its hours; a partial
+day would compare the two over different hours. Days without it are scored as before, so
+the TSO columns are simply blank for anything predating the archive.
+
 Outputs:
     scores/hourly.csv   one row per forecast hour with an actual value
-    scores/daily.csv    one row per fully-observed target day: MAE/MAPE model vs baseline
+    scores/daily.csv    one row per fully-observed target day: MAE/MAPE model vs baseline vs TSO
     docs/data.json      what the GitHub Pages chart reads
 Prints overall and rolling 7-day MAE.
 """
@@ -14,7 +23,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from features import load_hourly
+from features import load_hourly, read_tso_archive
 
 ROOT = Path(__file__).resolve().parent.parent
 FCST_DIR = ROOT / "forecasts"
@@ -33,7 +42,7 @@ def write_site_data(fc: pd.DataFrame, daily: pd.DataFrame) -> None:
     dates = sorted(fc.target_date.unique())[-(CHART_DAYS + 1):]   # last 14 days + tomorrow
     hourly = fc[fc.target_date.isin(dates)].reset_index()[
         ["time_utc", "target_date", "actual_mw", "forecast_mw", "p10_mw", "p90_mw", "baseline_mw",
-         "method", "model_version"]]
+         "tso_mw", "method", "model_version"]]
 
     summary = {"days_scored": int(len(daily)), "days_published": int(fc.target_date.nunique())}
     if len(daily):
@@ -47,6 +56,21 @@ def write_site_data(fc: pd.DataFrame, daily: pd.DataFrame) -> None:
             "fallback_days": int((daily.method != "model").sum()),
             "current_version": str(fc.sort_values("target_date")["model_version"].iloc[-1]),
         })
+        # Svenska kraftnat, over the days their forecast covers in full. Scored on the SAME
+        # days as the model it is compared with, never on a different subset.
+        tso = daily.dropna(subset=["mae_tso"])
+        if len(tso):
+            summary.update({
+                "tso_days": int(len(tso)),
+                "mae_tso_all": round(float(tso.mae_tso.mean()), 1),
+                "mae_tso_7d": round(float(tso.tail(7).mae_tso.mean()), 1),
+                "mape_tso_all": round(float(tso.mape_tso.mean()), 2),
+                "bias_tso_all": round(float(tso.bias_tso.mean()), 1),
+                # the model over exactly those days, so the two numbers are comparable
+                "mae_model_vs_tso": round(float(tso.mae_model.mean()), 1),
+                "mae_model_vs_tso_7d": round(float(tso.tail(7).mae_model.mean()), 1),
+                "mape_model_vs_tso": round(float(tso.mape_model.mean()), 2),
+            })
         # 80 % range: only days that published one (the range started after v2 went live)
         ranged = daily.dropna(subset=["range_coverage"])
         if len(ranged):
@@ -60,7 +84,11 @@ def write_site_data(fc: pd.DataFrame, daily: pd.DataFrame) -> None:
         # Error per model version, so a version change is visible in the numbers
         summary["by_version"] = {
             v: {"days": int(len(g)), "mae_model": round(float(g.mae_model.mean()), 1),
-                "mae_baseline": round(float(g.mae_baseline.mean()), 1)}
+                "mae_baseline": round(float(g.mae_baseline.mean()), 1),
+                **({"mae_tso": round(float(g.mae_tso.mean()), 1),
+                    "mae_model_vs_tso": round(float(g.dropna(subset=["mae_tso"]).mae_model.mean()), 1),
+                    "tso_days": int(g.mae_tso.notna().sum())}
+                   if g.mae_tso.notna().any() else {})}
             for v, g in daily.groupby("model_version")
         }
 
@@ -100,8 +128,10 @@ def main() -> None:
 
     actual = load_hourly()
     fc["actual_mw"] = actual.reindex(fc.index)
+    fc["tso_mw"] = read_tso_archive().reindex(fc.index)
     fc["err_model"] = fc["forecast_mw"] - fc["actual_mw"]
     fc["err_baseline"] = fc["baseline_mw"] - fc["actual_mw"]
+    fc["err_tso"] = fc["tso_mw"] - fc["actual_mw"]
 
     SCORE_DIR.mkdir(exist_ok=True)
     hourly = fc.dropna(subset=["actual_mw"])
@@ -125,13 +155,20 @@ def main() -> None:
             "mape_model": (x.err_model.abs() / x.actual_mw).mean() * 100,
             "mape_baseline": (x.err_baseline.abs() / x.actual_mw).mean() * 100,
             "bias_model": x.err_model.mean(),
+            # TSO columns only when their forecast covers the whole day, so the two are
+            # never compared over different hours
+            "mae_tso": x.err_tso.abs().mean() if x.tso_mw.notna().all() else float("nan"),
+            "mape_tso": ((x.err_tso.abs() / x.actual_mw).mean() * 100
+                         if x.tso_mw.notna().all() else float("nan")),
+            "bias_tso": x.err_tso.mean() if x.tso_mw.notna().all() else float("nan"),
             # share of hours inside the published 80 % range (NaN if the day had no range)
             "range_coverage": (((x.actual_mw >= x.p10_mw) & (x.actual_mw <= x.p90_mw)).mean() * 100
                                if x.p10_mw.notna().all() else float("nan")),
             "range_width": (x.p90_mw - x.p10_mw).mean() if x.p10_mw.notna().all() else float("nan"),
         })
     cols = ["date", "method", "model_version", "before_gate_closure", "hours", "mae_model", "mae_baseline",
-            "mape_model", "mape_baseline", "bias_model", "range_coverage", "range_width"]
+            "mae_tso", "mape_model", "mape_baseline", "mape_tso", "bias_model", "bias_tso",
+            "range_coverage", "range_width"]
     daily = pd.DataFrame(rows, columns=cols).round(2)
     daily.to_csv(SCORE_DIR / "daily.csv", index=False)
 
@@ -146,6 +183,12 @@ def main() -> None:
     print(f"  all days   MAE model {h.err_model.abs().mean():6.1f} MW | baseline {h.err_baseline.abs().mean():6.1f} MW")
     print(f"  last 7     MAE model {last7.err_model.abs().mean():6.1f} MW | baseline {last7.err_baseline.abs().mean():6.1f} MW")
     print(f"  fallbacks  {(daily.method != 'model').sum()} of {len(daily)} day(s)")
+    td = daily.dropna(subset=["mae_tso"])
+    if len(td):
+        gap = td.mae_model.mean() - td.mae_tso.mean()
+        print(f"  vs TSO     {len(td)} day(s)  model {td.mae_model.mean():6.1f} MW | "
+              f"Svenska kraftnat {td.mae_tso.mean():6.1f} MW  "
+              f"({gap:+.1f} MW, {gap / td.mae_tso.mean() * 100:+.1f} %)")
     rd = daily.dropna(subset=["range_coverage"])
     if len(rd):
         print(f"  80% range  {len(rd)} day(s)  coverage {rd.range_coverage.mean():.1f} % (target 80)  "

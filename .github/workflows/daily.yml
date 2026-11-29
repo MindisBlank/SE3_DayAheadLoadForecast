@@ -46,7 +46,13 @@ jobs:
 
       - name: Forecast tomorrow
         run: python src/forecast.py
-
+      
+      - name: Fetch TSO forecast (ENTSO-E)
+        continue-on-error: true
+        env:
+          ENTSOE_API_TOKEN: ${{ secrets.ENTSOE_API_TOKEN }}
+        run: python src/fetch.py --tso 
+            
       - name: Score past forecasts
         run: python src/score.py
 
