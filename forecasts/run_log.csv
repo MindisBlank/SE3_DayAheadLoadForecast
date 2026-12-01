@@ -213,3 +213,4 @@ run_utc,target_date,method,note,model_version,before_gate_closure,bias_shift_mw
 2026-11-30T16:04Z,2026-12-01,model,trained on 34138 h on 21 features; bias shift -6 MW from 69 scored day(s); weather: smhi regional 9 cities (fresh),v3,False,-6.0
 2026-11-30T18:59Z,2026-12-01,exists,2026-12-01.csv already published,,,
 2026-11-30T20:29Z,2026-12-01,exists,2026-12-01.csv already published,,,
+2026-12-01T23:03Z,2026-12-03,baseline,load data stale: 4 of 24 target hours lack their 48 h lag (2026-12-01 19:00 to 2026-12-01 22:00 UTC); load ends 2026-12-01 18:00:00+00:00; weather: none,baseline,True,0.0
