@@ -62,6 +62,37 @@ WX_GROUPS = {
     "precip": ["wx_precip"],
 }
 
+# Candidate v4 temperature features, grouped so the ablation can price them separately.
+TX_GROUPS = {
+    "smoothed": ["tx_smooth_fast", "tx_smooth_slow", "tx_hdh_slow"],
+    "minmax": ["tx_slow_min24", "tx_slow_max24"],
+    "trajectory": ["tx_vs_slow", "tx_slow_change_24"],
+    "lags": ["tx_lag_1", "tx_lag_2", "tx_lag_3", "tx_lag_24"],
+}
+
+
+def tx_features(df: pd.DataFrame) -> list[str]:
+    return [c for c in df.columns if c.startswith("tx_")]
+
+
+def temp_ablation_variants(df: pd.DataFrame) -> dict:
+    """v3 as it ships, then v3 plus one temperature group at a time, then all of them.
+
+    Baseline here is v3 WITH the weather variables, because that is what is live. The
+    question is what the temperature set adds on top of the current model, not what it adds
+    to a model nobody runs.
+    """
+    base = FEATURES + sorted(wx_features(df))
+    have = set(tx_features(df))
+    groups = {k: [c for c in v if c in have] for k, v in TX_GROUPS.items()}
+    groups = {k: v for k, v in groups.items() if v}
+    out = {"v3 (live)": (base, None, False)}
+    for name, cols in groups.items():
+        out[f"+{name}"] = (base + cols, None, False)
+    if len(groups) > 1:
+        out["+all temp"] = (base + sorted(have), None, False)
+    return out
+
 
 def ablation_variants(df: pd.DataFrame) -> dict:
     """v2 plus one weather variable at a time; same features, same everything else."""
@@ -177,10 +208,14 @@ def main() -> None:
     p.add_argument("--retrain-days", type=int, default=7)
     p.add_argument("--days", type=int, help="only the first N days of each year (smoke test)")
     p.add_argument("--ablation", action="store_true", help="test one weather variable at a time")
+    p.add_argument("--temp-ablation", action="store_true",
+                   help="test the candidate v4 temperature features on top of live v3")
     a = p.parse_args()
 
-    df = build_dataset("regional", weather=True)
+    df = build_dataset("regional", weather=True, temp_extra=a.temp_ablation)
     wx = wx_features(df)
+    if a.temp_ablation:
+        print(f"Candidate temperature features: {', '.join(tx_features(df))}\n")
     print(f"Extra weather: {', '.join(wx) if wx else 'none (run: python src/fetch_weather.py --extra)'}\n")
 
     rows = []
@@ -189,7 +224,12 @@ def main() -> None:
         if a.days:
             days = days[:a.days]
         print(f"=== test year {days[0].date()} -> {days[-1].date()} ({len(days)} days)")
-        chosen = ablation_variants(df) if a.ablation else variants(df)
+        if a.temp_ablation:
+            chosen = temp_ablation_variants(df)
+        elif a.ablation:
+            chosen = ablation_variants(df)
+        else:
+            chosen = variants(df)
         for name, (feats, months, ratio) in chosen.items():
             pred = run_variant(df, days, feats, months, ratio, a.retrain_days, name)
             actual = df[TARGET].reindex(pred.index)
@@ -206,7 +246,9 @@ def main() -> None:
                      **metrics(df["load_lag_168"].reindex(hours), df)})
 
     res = pd.DataFrame(rows).round(1)
-    out = ROOT / "backtest" / ("ablation_results.csv" if a.ablation else "adaptive_results.csv")
+    name = ("temp_ablation_results.csv" if a.temp_ablation
+            else "ablation_results.csv" if a.ablation else "adaptive_results.csv")
+    out = ROOT / "backtest" / name
     out.parent.mkdir(exist_ok=True)
     res.to_csv(out, index=False)
 

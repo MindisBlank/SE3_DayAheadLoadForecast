@@ -77,9 +77,13 @@ BIAS_FILTER = {"half_life": 1, "damping": 0.4, "stat": "median", "cap": 150, "sk
 
 
 def feature_list(df: pd.DataFrame) -> list:
-    """v2 features, plus whatever weather columns the frame carries (that is what makes it v3).
-    Every function below takes `feats`; leaving it out means "use whatever this frame has"."""
-    return FEATURES + sorted(c for c in df.columns if c.startswith("wx_"))
+    """v2 features, plus whatever extra columns the frame carries: wx_ for the weather
+    variables (that is what makes it v3), tx_ for the extended temperature set. A frame only
+    has them if it was built with weather=True / temp_extra=True, so nothing reaches the live
+    model until build_dataset is asked for it. Every function below takes `feats`; leaving it
+    out means "use whatever this frame has"."""
+    extra = sorted(c for c in df.columns if c.startswith(("wx_", "tx_")))
+    return FEATURES + extra
 
 
 def required(feats: list) -> list:
@@ -90,7 +94,7 @@ def required(feats: list) -> list:
     a row with no rain reading still teaches the model everything else it knows. Live
     forecasts are checked separately (forecast.py only runs v3 when every weather value for
     the target day is present), so the model never has to guess at prediction time."""
-    return [c for c in feats if not c.startswith("wx_")] + [TARGET]
+    return [c for c in feats if not c.startswith(("wx_", "tx_"))] + [TARGET]
 
 
 def bias_shift(daily_err: pd.Series, cfg: dict = BIAS_FILTER) -> float:
@@ -240,11 +244,13 @@ def main() -> None:
                    help="temperature input: regional (v2, live) or stockholm (v1)")
     p.add_argument("--weather", action="store_true",
                    help="add wind/cloud/humidity/rain (v3; needs fetch_weather.py --extra)")
+    p.add_argument("--temp-extra", action="store_true",
+                   help="add the smoothed/lagged temperature set (candidate for v4)")
     a = p.parse_args()
 
     key = "regional+weather" if a.weather and a.temp == "regional" else a.temp
     print(f"Model {VERSIONS[key]} ({key.replace('+', ' + ')})")
-    df = build_dataset(a.temp, weather=a.weather)
+    df = build_dataset(a.temp, weather=a.weather, temp_extra=a.temp_extra)
     if a.final:
         model = train(df)
         out = ROOT / "models" / "lgbm_load.txt"

@@ -299,10 +299,58 @@ def add_weather_features(df: pd.DataFrame, wx: pd.DataFrame | None = None) -> pd
     return df
 
 
-def build_dataset(temp_source: str = "regional", weather: bool = False) -> pd.DataFrame:
+# Retention factors for the smoothed temperatures, as used in the GAM load-forecasting
+# literature: T_bar(t) = a * T_bar(t-1) + (1 - a) * T(t), at hourly steps. pandas takes the
+# complementary weight, so a = 0.95 is ewm(alpha=0.05), a half-life of about 13.5 hours.
+TEMP_SMOOTH = {"fast": 0.95, "slow": 0.99}
+
+
+def add_temp_features(df: pd.DataFrame, temp: pd.Series) -> pd.DataFrame:
+    """Thermal-inertia and trajectory temperature features, prefixed tx_.
+
+    Buildings do not respond to the temperature at this instant; they respond to how cold it
+    has been for a while. One instantaneous reading and a 24 h mean, which is all the model
+    had before this, cannot express that. The smoothed series carry days of memory, and the
+    difference between the instantaneous and the slow series says which way it is moving,
+    which is the one thing the model has no way of knowing today.
+
+    Computed on the full series and reindexed afterwards, so a one-day live frame gets the
+    same values as training rather than a window that starts at midnight.
+    """
+    t = temp.sort_index()
+    idx = df.index
+    smooth = {}
+    for name, retention in TEMP_SMOOTH.items():
+        smooth[name] = t.ewm(alpha=1 - retention).mean()
+        df[f"tx_smooth_{name}"] = smooth[name].reindex(idx)
+
+    slow = smooth["slow"]
+    df["tx_slow_min24"] = slow.rolling(24, min_periods=18).min().reindex(idx)
+    df["tx_slow_max24"] = slow.rolling(24, min_periods=18).max().reindex(idx)
+    df["tx_hdh_slow"] = (17 - df["tx_smooth_slow"]).clip(lower=0)
+
+    # Trajectory: where today sits against the multi-day level, and how fast that level moves.
+    df["tx_vs_slow"] = df["temp_c"] - df["tx_smooth_slow"]
+    df["tx_slow_change_24"] = (slow - slow.shift(24, freq="h")).reindex(idx)
+
+    # The recency effect: Wang, Liu and Hong found lagged hourly temperatures worth 18 to
+    # 21 % on their aggregate model. Whether that survives next to the smoothed series on a
+    # boosted tree is exactly what the ablation is for.
+    for lag in (1, 2, 3, 24):
+        df[f"tx_lag_{lag}"] = t.shift(lag, freq="h").reindex(idx)
+    return df
+
+
+def build_dataset(temp_source: str = "regional", weather: bool = False,
+                  temp_extra: bool = False) -> pd.DataFrame:
     y = load_hourly()
-    df = make_features(y, temperature(temp_source), y.index)
-    return add_weather_features(df) if weather else df
+    temp = temperature(temp_source)
+    df = make_features(y, temp, y.index)
+    if weather:
+        df = add_weather_features(df)
+    if temp_extra:
+        df = add_temp_features(df, temp)
+    return df
 
 
 def check(df: pd.DataFrame) -> None:

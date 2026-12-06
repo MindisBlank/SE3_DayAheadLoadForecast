@@ -189,7 +189,7 @@ def lookup_regional(since: str) -> pd.DataFrame:
             if share < MIN_HOURLY_SHARE:
                 print(f"  rejected: only {share:.0%} of hours reported over the last year\n")
                 continue
-            df.rename(columns={"value": "temp_c"}).to_csv(DATA_DIR / f"temp_obs_{st['id']}.csv")
+            write_obs(df, DATA_DIR / f"temp_obs_{st['id']}.csv", "temp_c")
             chosen = {"city": city, "weight": w, **st}
             print(f"  accepted ({share:.0%} hourly)\n")
             break
@@ -211,7 +211,7 @@ def refresh_regional(since: str) -> None:
             continue
         print(f"{r['city']}:")
         try:
-            fetch_obs(r["id"], since).rename(columns={"value": "temp_c"}).to_csv(DATA_DIR / f"temp_obs_{r['id']}.csv")
+            write_obs(fetch_obs(r["id"], since), DATA_DIR / f"temp_obs_{r['id']}.csv", "temp_c")
         except Exception as e:      # keep the old file; the forecast step checks coverage
             print(f"  FAILED ({e}); keeping the cached file")
         print()
@@ -257,7 +257,7 @@ def fetch_extra(since: str) -> None:
                 if share < 0.8:
                     print(f"  {city['city']}: {st['station']} only {share:.0%} hourly - trying next")
                     continue
-                df.rename(columns={"value": name}).to_csv(DATA_DIR / f"wx_{name}_{st['id']}.csv")
+                write_obs(df, DATA_DIR / f"wx_{name}_{st['id']}.csv", name)
                 found.append({"city": city["city"], "variable": name, "weight": city["weight"],
                               "id": st["id"], "station": st["station"], "km": st["km"]})
                 print(f"  {city['city']}: {st['station']} ({st['km']} km, {share:.0%} hourly"
@@ -273,6 +273,42 @@ def fetch_extra(since: str) -> None:
           ", ".join(f"{v} {w:.0%}" for v, w in cov.items()))
 
 
+def write_obs(df: pd.DataFrame, path: Path, column: str) -> None:
+    """Merge an observation download into its cached file. Never shrinks it.
+
+    The daily refresh used to write whatever it had just downloaded straight over the file.
+    fetch_obs tolerates one missing SMHI period, so on a day when the corrected archive was
+    unavailable it returned the last few months alone and that slice replaced three and a
+    half years. That is what happened to Goteborg's cloud series on 5 Dec 2026: 984 kB of
+    history became 91 kB in one run, and because one missing city drops the weighted series
+    below its coverage threshold, every cloud hour before 29 July 2026 silently became NaN.
+
+    Newest value wins where the two overlap, because SMHI corrects recent observations, the
+    same rule the load fetch uses. A download that is somehow empty leaves the file alone.
+    """
+    new = df.rename(columns={"value": column})[[column]]
+    if new.empty:
+        print(f"  nothing returned; keeping {path.name} as it is")
+        return
+    if path.exists():
+        old = pd.read_csv(path, parse_dates=["time_utc"], index_col="time_utc")
+        idx = pd.DatetimeIndex(old.index)
+        old.index = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
+        before = len(old)
+        merged = pd.concat([old[[column]], new])
+        merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+        if len(merged) < before:
+            raise SystemExit(f"{path.name}: merge would drop rows ({before} -> {len(merged)}); "
+                             "refusing to write")
+        grew = len(merged) - before
+        print(f"  {before} rows + {len(new)} fetched -> {len(merged)} ({grew:+d})")
+    else:
+        merged = new.sort_index()
+        print(f"  new file, {len(merged)} rows")
+    merged.index.name = "time_utc"
+    merged.to_csv(path)
+
+
 def refresh_extra(since: str) -> None:
     """Re-download the extra weather history for the stations already chosen (daily job)."""
     meta = pd.read_csv(DATA_DIR / "wx_stations.csv", dtype={"id": str})
@@ -286,7 +322,7 @@ def refresh_extra(since: str) -> None:
             print(f"  FAILED ({e}); keeping the cached file")
             continue
         df = df[df.value.between(lo, hi)]
-        df.rename(columns={"value": r["variable"]}).to_csv(DATA_DIR / f"wx_{r['variable']}_{r['id']}.csv")
+        write_obs(df, DATA_DIR / f"wx_{r['variable']}_{r['id']}.csv", r["variable"])
         print()
 
 
