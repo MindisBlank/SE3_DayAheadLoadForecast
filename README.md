@@ -92,9 +92,10 @@ My first attempt used LightGBM quantile models and held only 52 % of hours. Erro
 | 2 | `fetch.py --tso` | Svenska kraftnät's own day-ahead forecast, first value seen per hour kept |
 | 3 | `fetch_weather.py` | Observed temperature for 9 cities, plus wind, cloud, humidity and rain |
 | 4 | `forecast.py` | SMHI point forecasts, retrain LightGBM, apply the bias correction, publish |
+| 4b | `significance.py` | Diebold-Mariano on any finished ablation, so a close call is decided rather than eyeballed |
 | 5 | `score.py` | Rebuild `scores/` from every published forecast, write the page data |
 
-**Features.** Population-weighted temperature over 9 SE3 cities, its 24-hour mean, heating degree-hours, load 48 and 168 hours earlier, and Swedish calendar features: hour, weekday, day of year, public holidays, eves like Midsommarafton, bridge days, Christmas. v3 adds wind, cloud cover, humidity, rain and a wind-chill interaction.
+**Features.** Population-weighted temperature over 9 SE3 cities, its 24-hour mean, heating degree-hours, load 48 and 168 hours earlier, and Swedish calendar features: hour, weekday, day of year, public holidays, eves like Midsommarafton, bridge days, Christmas. v3 adds wind, cloud cover, humidity, rain and a wind-chill interaction. v4 adds the length of the current run of days off and the position within it.
 
 **Why 48 hours is the shortest lag.** The forecast for day D is made on the morning of D−1, when D−1's evening has not happened. A 24-hour lag would leak data that does not exist yet.
 
@@ -104,8 +105,8 @@ My first attempt used LightGBM quantile models and held only 52 % of hours. Erro
 
 The job never stops because an API is down. It takes the best path available and logs which, in [`forecasts/run_log.csv`](forecasts/run_log.csv):
 
-1. **v3** with fresh SMHI forecasts, or the newest archive that still covers tomorrow. Failed cities drop out and weights renormalise, down to 80 % of total weight.
-2. **v2**, temperature only, if the extra weather has a gap. Same model code, fewer columns.
+1. **v4** with fresh SMHI forecasts, or the newest archive that still covers tomorrow. Failed cities drop out and weights renormalise, down to 80 % of total weight.
+2. **v2**, temperature only, if the extra weather has a gap. Same model code, fewer columns. Not v3, and not v2 plus the calendar pair: both are combinations nothing has measured, and inventing one live is not something to do at 04:37 in the morning.
 3. **v1**, Stockholm temperature only.
 4. **baseline**, if no usable weather exists or the load is stale.
 5. **skipped**, if even last week's load is missing.
@@ -120,8 +121,26 @@ A version only goes live after beating the current one on **both** backtest year
 | v2 | 23 Sep 2026 | Temperature = population-weighted mean over 9 SE3 cities |
 | v2 + range | 22 Sep 2026 | 80 % range added, point forecast unchanged |
 | v3 | 14 Oct 2026 | Wind, cloud, humidity, rain, and a self-correcting bias filter |
+| v4 | 7 Dec 2026 | How long a run of days off this day sits in, and where in it |
 
 Four other ideas were tested and rejected: predicting the change from last week, a recent-level feature, weighting recent data more heavily, and a ratio target. All lost to v1 on both years.
+
+### What v4 changed, and how we know it is real
+
+`is_holiday` is one bit, and it says the same thing about a lone Thursday holiday and about day four of a five-day Christmas break. Those do not look alike. v4 adds the length of the current run of days off and the position within it, both pure calendar, so they are known years ahead and can never arrive late.
+
+| Over 604 test days | Effect on MAE | p |
+|---|---|---|
+| **break length and position** | **−7.29 MW** | **0.0003** |
+| all calendar features together | −4.39 MW | 0.051 |
+| which holiday it is | −2.24 MW | 0.142 |
+| industrisemester | −1.37 MW | 0.401 |
+
+Error on days off fell from 383 to 309 MW, which is where the feature was aimed, and winter fell from 296 to 282.
+
+The other two are the more useful lesson. Sweden's industrial shutdown is plainly visible in the raw load, with weeks 29 to 31 running 9 % below the surrounding weeks, and knowing which holiday it is ought to matter when Midsommardagen is 14 % down and Kristi himmelsfärd is level. Neither survived measurement. `doy` was evidently already carrying most of it.
+
+Two more were dropped before being built, because the load does not show them at all: sportlov (weeks 7, 8 and 9 came out +3.5, +4.7 and −2.4 %) and höstlov (week 44, −0.3 %). School holidays do not shut down industry or heating.
 
 ### What the weather variables are actually worth
 

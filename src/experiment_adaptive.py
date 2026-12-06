@@ -41,6 +41,7 @@ import numpy as np
 import pandas as pd
 
 from features import build_dataset, extra_weather
+from significance import daily_loss, report as dm_report
 from model import FEATURES, PARAMS, NUM_ROUNDS, TARGET, required
 import lightgbm as lgb
 
@@ -73,6 +74,39 @@ TX_GROUPS = {
 
 def tx_features(df: pd.DataFrame) -> list[str]:
     return [c for c in df.columns if c.startswith("tx_")]
+
+
+CAL_GROUPS = {
+    "industrisemester": ["cal_industrisemester", "cal_iso_week"],
+    "holiday_id": ["cal_holiday_id"],
+    "run_shape": ["cal_run_length", "cal_run_position"],
+}
+
+
+def calendar_variants(df: pd.DataFrame) -> dict:
+    """v3 as it ships, then v3 plus each calendar group, then all of them."""
+    base = FEATURES + sorted(wx_features(df))
+    have = set(c for c in df.columns if c.startswith("cal_"))
+    groups = {k: [c for c in v if c in have] for k, v in CAL_GROUPS.items()}
+    groups = {k: v for k, v in groups.items() if v}
+    out = {"v3 (live)": (base, None, False)}
+    for name, cols in groups.items():
+        out[f"+{name}"] = (base + cols, None, False)
+    if len(groups) > 1:
+        out["+all calendar"] = (base + sorted(have), None, False)
+    return out
+
+
+def gap_variants(df: pd.DataFrame) -> dict:
+    """v3 as it ships, then v3 plus each station-gap feature, then all of them."""
+    base = FEATURES + sorted(wx_features(df))
+    gaps = sorted(c for c in df.columns if c.startswith("tx_gap_"))
+    out = {"v3 (live)": (base, None, False)}
+    for g in gaps:
+        out[f"+{g.replace('tx_gap_', '')}"] = (base + [g], None, False)
+    if len(gaps) > 1:
+        out["+all gaps"] = (base + gaps, None, False)
+    return out
 
 
 def temp_ablation_variants(df: pd.DataFrame) -> dict:
@@ -210,21 +244,39 @@ def main() -> None:
     p.add_argument("--ablation", action="store_true", help="test one weather variable at a time")
     p.add_argument("--temp-ablation", action="store_true",
                    help="test the candidate v4 temperature features on top of live v3")
+    p.add_argument("--gap-ablation", action="store_true",
+                   help="test the station-gap features (Visby, Borlange) on top of live v3")
+    p.add_argument("--calendar-ablation", action="store_true",
+                   help="test the extra Swedish calendar features on top of live v3")
     a = p.parse_args()
 
-    df = build_dataset("regional", weather=True, temp_extra=a.temp_ablation)
+    df = build_dataset("regional", weather=True, temp_extra=a.temp_ablation,
+                       gaps=a.gap_ablation, calendar_extra=a.calendar_ablation)
     wx = wx_features(df)
     if a.temp_ablation:
         print(f"Candidate temperature features: {', '.join(tx_features(df))}\n")
+    if a.calendar_ablation:
+        print(f"Extra calendar features: "
+              f"{', '.join(sorted(c for c in df.columns if c.startswith('cal_')))}\n")
+    if a.gap_ablation:
+        gaps = sorted(c for c in df.columns if c.startswith("tx_gap_"))
+        if not gaps:
+            raise SystemExit("No gap features. Add the stations and run: "
+                             "python src/fetch_weather.py --relookup")
+        print(f"Station-gap features: {', '.join(gaps)}\n")
     print(f"Extra weather: {', '.join(wx) if wx else 'none (run: python src/fetch_weather.py --extra)'}\n")
 
-    rows = []
+    rows, preds = [], {}
     for yr in a.years:
         days = pd.date_range(f"{yr}-09-01", f"{int(yr) + 1}-09-01", freq="D", inclusive="left")
         if a.days:
             days = days[:a.days]
         print(f"=== test year {days[0].date()} -> {days[-1].date()} ({len(days)} days)")
-        if a.temp_ablation:
+        if a.calendar_ablation:
+            chosen = calendar_variants(df)
+        elif a.gap_ablation:
+            chosen = gap_variants(df)
+        elif a.temp_ablation:
             chosen = temp_ablation_variants(df)
         elif a.ablation:
             chosen = ablation_variants(df)
@@ -233,6 +285,7 @@ def main() -> None:
         for name, (feats, months, ratio) in chosen.items():
             pred = run_variant(df, days, feats, months, ratio, a.retrain_days, name)
             actual = df[TARGET].reindex(pred.index)
+            preds[(yr, name)] = pred
             for fname, hl, damp in ([("none", None, 1.0)] +
                                     [(f"ewma{h}", h, 1.0) for h in HALF_LIVES] +
                                     [(f"half{h}", h, 0.5) for h in HALF_LIVES]):
@@ -245,8 +298,60 @@ def main() -> None:
         rows.append({"test_year": yr, "variant": "baseline", "filter": "none",
                      **metrics(df["load_lag_168"].reindex(hours), df)})
 
+    # ---- is any of this distinguishable from luck?
+    # Every comparison in this project has come down to 1 to 3 MW on a base of 250, decided
+    # by eye. Paired by day, the shared difficulty of a hard day cancels and the question
+    # becomes answerable. Where it stays unanswerable, that is worth knowing too.
+    ref = next(iter(chosen))
+    loss_rows = []
+    for yr in a.years:
+        year_preds = {n: p for (y, n), p in preds.items() if y == yr}
+        if len(year_preds) > 1:
+            print(f"\n=== test year {yr} ===")
+            dm_report(year_preds, df[TARGET], reference=ref)
+        for n, pr in year_preds.items():
+            dl = daily_loss(pr, df[TARGET].reindex(pr.index))
+            loss_rows.append(pd.DataFrame({"test_year": yr, "variant": n,
+                                           "date": dl.index, "daily_mae": dl.to_numpy()}))
+    pooled = {n: pd.concat([daily_loss(p, df[TARGET].reindex(p.index))
+                            for (y, nm), p in preds.items() if nm == n])
+              for n in {nm for _, nm in preds}}
+    if len(pooled) > 1 and len(a.years) > 1:
+        print(f"\n=== both test years pooled ({sum(len(v) for v in pooled.values()) // len(pooled)} days) ===")
+        # these are already per-day losses, so DM them directly
+        from significance import dm_test, verdict
+        out = []
+        for n, l in pooled.items():
+            if n == ref:
+                continue
+            common = l.index.intersection(pooled[ref].index)
+            r = dm_test(l.loc[common], pooled[ref].loc[common])
+            out.append({"variant": n, "days": r["n"], "MAE": l.loc[common].mean(),
+                        "vs ref (MW)": r["mean_diff"], "DM": r["dm"], "p": r["p"],
+                        "verdict": verdict(r["mean_diff"], r["p"])})
+        print(pd.DataFrame(out).sort_values("vs ref (MW)")
+              .round({"MAE": 1, "vs ref (MW)": 2, "DM": 2, "p": 4}).to_string(index=False))
+        sd = {n: float((l.loc[pooled[ref].index.intersection(l.index)]
+                        - pooled[ref].loc[pooled[ref].index.intersection(l.index)]).std())
+              for n, l in pooled.items() if n != ref}
+        if sd:
+            m = sum(sd.values()) / len(sd)
+            print(f"\n  day-to-day sd of the MAE difference: {m:.1f} MW")
+            print(f"  smallest effect detectable here with 80 % power: "
+                  f"about {2.8 * m / (len(pooled[ref]) ** 0.5):.1f} MW")
+            print("  an effect smaller than that cannot be confirmed with this much data,")
+            print("  however many times the ablation is re-run.")
+
+    if loss_rows:
+        lf = ROOT / "backtest" / "daily_losses.csv"
+        lf.parent.mkdir(exist_ok=True)
+        pd.concat(loss_rows).to_csv(lf, index=False)
+        print(f"\nSaved {lf}")
+
     res = pd.DataFrame(rows).round(1)
-    name = ("temp_ablation_results.csv" if a.temp_ablation
+    name = ("calendar_ablation_results.csv" if a.calendar_ablation
+            else "gap_ablation_results.csv" if a.gap_ablation
+            else "temp_ablation_results.csv" if a.temp_ablation
             else "ablation_results.csv" if a.ablation else "adaptive_results.csv")
     out = ROOT / "backtest" / name
     out.parent.mkdir(exist_ok=True)

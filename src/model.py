@@ -42,7 +42,8 @@ ROOT = Path(__file__).resolve().parent.parent
 TARGET = "load_mw"
 # Model versions: same features and settings, different temperature input.
 # Every published forecast records which one produced it.
-VERSIONS = {"stockholm": "v1", "regional": "v2", "regional+weather": "v3"}
+VERSIONS = {"stockholm": "v1", "regional": "v2", "regional+weather": "v3",
+            "regional+weather+runshape": "v4"}
 
 FEATURES = [
     "temp_c", "temp_24h_mean", "hdh",
@@ -78,11 +79,12 @@ BIAS_FILTER = {"half_life": 1, "damping": 0.4, "stat": "median", "cap": 150, "sk
 
 def feature_list(df: pd.DataFrame) -> list:
     """v2 features, plus whatever extra columns the frame carries: wx_ for the weather
-    variables (that is what makes it v3), tx_ for the extended temperature set. A frame only
+    variables (that is what makes it v3), tx_ for the extended temperature set, cal_ for the
+    extra Swedish calendar features. A frame only
     has them if it was built with weather=True / temp_extra=True, so nothing reaches the live
     model until build_dataset is asked for it. Every function below takes `feats`; leaving it
     out means "use whatever this frame has"."""
-    extra = sorted(c for c in df.columns if c.startswith(("wx_", "tx_")))
+    extra = sorted(c for c in df.columns if c.startswith(("wx_", "tx_", "cal_")))
     return FEATURES + extra
 
 
@@ -94,7 +96,7 @@ def required(feats: list) -> list:
     a row with no rain reading still teaches the model everything else it knows. Live
     forecasts are checked separately (forecast.py only runs v3 when every weather value for
     the target day is present), so the model never has to guess at prediction time."""
-    return [c for c in feats if not c.startswith(("wx_", "tx_"))] + [TARGET]
+    return [c for c in feats if not c.startswith(("wx_", "tx_", "cal_"))] + [TARGET]
 
 
 def bias_shift(daily_err: pd.Series, cfg: dict = BIAS_FILTER) -> float:
@@ -245,12 +247,17 @@ def main() -> None:
     p.add_argument("--weather", action="store_true",
                    help="add wind/cloud/humidity/rain (v3; needs fetch_weather.py --extra)")
     p.add_argument("--temp-extra", action="store_true",
-                   help="add the smoothed/lagged temperature set (candidate for v4)")
+                   help="add the smoothed/lagged temperature set (tested, not shipped)")
+    p.add_argument("--run-shape", action="store_true",
+                   help="add the break-length calendar features (v4)")
     a = p.parse_args()
 
     key = "regional+weather" if a.weather and a.temp == "regional" else a.temp
+    if a.weather and a.run_shape and a.temp == "regional":
+        key = "regional+weather+runshape"
     print(f"Model {VERSIONS[key]} ({key.replace('+', ' + ')})")
-    df = build_dataset(a.temp, weather=a.weather, temp_extra=a.temp_extra)
+    df = build_dataset(a.temp, weather=a.weather, temp_extra=a.temp_extra,
+                       run_shape=a.run_shape)
     if a.final:
         model = train(df)
         out = ROOT / "models" / "lgbm_load.txt"
@@ -259,7 +266,8 @@ def main() -> None:
         print(f"Trained on {df.index.min():%Y-%m-%d} -> {df.index.max():%Y-%m-%d}; saved {out}")
     else:
         # v2 keeps the plain file name (compare_tso.py reads it); v1 and v3 get a suffix
-        suffix = {"stockholm": "_v1", "regional": "", "regional+weather": "_v3"}[key]
+        suffix = {"stockholm": "_v1", "regional": "", "regional+weather": "_v3",
+                  "regional+weather+runshape": "_v4"}[key]
         backtest(df, a.test_start, a.test_end, suffix=suffix)
 
 

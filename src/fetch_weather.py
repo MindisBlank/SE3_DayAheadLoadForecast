@@ -54,6 +54,17 @@ REGIONAL = {
     "Karlstad":  (59.40, 13.50, 0.05),
     "Gävle":     (60.67, 17.14, 0.03),   # northern edge of SE3, colder
 }
+
+# Fetched like any other station, and forecast with them, but NOT averaged into temp_c.
+# Each becomes its own "this station minus the mainland" feature instead. The weight is
+# carried for bookkeeping only; nothing multiplies by it while in_composite is 0.
+# Visby was picked by src/station_scout.py: 22 % of what it says in winter cannot be
+# reconstructed from the other nine, against 14 % for the most distinctive of them.
+# Borlänge rides along at 8 % so the ablation prices both in one run.
+GAP_STATIONS = {
+    "Visby":    (57.63, 18.29, 0.014),
+    "Borlänge": (60.49, 15.42, 0.013),
+}
 MIN_HOURLY_SHARE = 0.90   # a regional station must report at least this share of hours
 MAX_CANDIDATES = 6        # stations tried per city, nearest first
 MAX_EXTRA_KM = 60         # an extra-weather station further away than this is not that city
@@ -176,7 +187,12 @@ def candidate_stations(lat: float, lon: float, since: str, param: str = "1") -> 
 def lookup_regional(since: str) -> pd.DataFrame:
     """Pick, per city, the nearest station that really reports hourly. Saves the list."""
     rows = []
-    for city, (lat, lon, w) in REGIONAL.items():
+    previous = {}
+    if REGIONAL_META.exists():      # keep in_composite across a re-lookup
+        old = pd.read_csv(REGIONAL_META, dtype={"id": str})
+        if "in_composite" in old.columns:
+            previous = dict(zip(old.city, old.in_composite.fillna(1).astype(int)))
+    for city, (lat, lon, w) in {**REGIONAL, **GAP_STATIONS}.items():
         chosen = None
         for st in candidate_stations(lat, lon, since)[:MAX_CANDIDATES]:
             print(f"{city}: trying {st['station']} (id {st['id']}, {st['km']} km)")
@@ -190,7 +206,8 @@ def lookup_regional(since: str) -> pd.DataFrame:
                 print(f"  rejected: only {share:.0%} of hours reported over the last year\n")
                 continue
             write_obs(df, DATA_DIR / f"temp_obs_{st['id']}.csv", "temp_c")
-            chosen = {"city": city, "weight": w, **st}
+            in_comp = previous.get(city, 0 if city in GAP_STATIONS else 1)
+            chosen = {"city": city, "weight": w, **st, "in_composite": in_comp}
             print(f"  accepted ({share:.0%} hourly)\n")
             break
         if chosen:
@@ -199,8 +216,64 @@ def lookup_regional(since: str) -> pd.DataFrame:
             print(f"{city}: NO hourly station found within {MAX_CANDIDATES} candidates - left out\n")
     meta = pd.DataFrame(rows)
     meta.to_csv(REGIONAL_META, index=False)
-    print(f"Saved {REGIONAL_META}  ({len(meta)} of {len(REGIONAL)} cities)")
+    n_comp = int(meta["in_composite"].sum()) if len(meta) else 0
+    print(f"Saved {REGIONAL_META}  ({len(meta)} stations, {n_comp} in the composite)")
     return meta
+
+
+def add_missing_stations(since: str) -> None:
+    """Look up only the cities not already in the station list, and append them.
+
+    Deliberately not --relookup. That re-picks every city, and if SMHI availability has
+    shifted since, a city can quietly move to a different station whose file then starts at
+    `since` with no history behind it. Nine working stations are not worth re-rolling to add
+    two new ones.
+    """
+    if not REGIONAL_META.exists():
+        raise SystemExit("No station list yet; run --relookup first.")
+    meta = pd.read_csv(REGIONAL_META, dtype={"id": str})
+    if "in_composite" not in meta.columns:
+        meta["in_composite"] = 1
+    have = set(meta.city)
+    wanted = {**REGIONAL, **GAP_STATIONS}
+    todo = {c: v for c, v in wanted.items() if c not in have}
+    if not todo:
+        print("Station list already has every city; nothing to add.")
+        return
+
+    rows = []
+    for city, (lat, lon, w) in todo.items():
+        print(f"{city}: looking up")
+        for st in candidate_stations(lat, lon, since)[:MAX_CANDIDATES]:
+            print(f"  trying {st['station']} (id {st['id']}, {st['km']} km)")
+            try:
+                df = fetch_obs(st["id"], since)
+            except Exception as e:
+                print(f"    failed: {e}")
+                continue
+            share = hourly_share(df)
+            if share < MIN_HOURLY_SHARE:
+                print(f"    rejected: only {share:.0%} hourly")
+                continue
+            write_obs(df, DATA_DIR / f"temp_obs_{st['id']}.csv", "temp_c")
+            rows.append({"city": city, "weight": w, **st,
+                         "in_composite": 0 if city in GAP_STATIONS else 1})
+            print(f"    accepted ({share:.0%} hourly)")
+            break
+        else:
+            print(f"  NO hourly station found for {city}")
+        print()
+
+    if not rows:
+        print("Nothing added.")
+        return
+    out = pd.concat([meta, pd.DataFrame(rows)], ignore_index=True)
+    out.to_csv(REGIONAL_META, index=False)
+    added = ", ".join(f"{r['city']} ({'composite' if r['in_composite'] else 'gap feature'})"
+                      for r in rows)
+    print(f"Added: {added}")
+    print(f"Saved {REGIONAL_META}  ({len(out)} stations, "
+          f"{int(out['in_composite'].sum())} in the composite)")
 
 
 def refresh_regional(since: str) -> None:
@@ -426,7 +499,9 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--forecast", action="store_true", help="archive the Stockholm SNOW1g forecast")
     p.add_argument("--regional-forecast", action="store_true", help="archive the 9-city SNOW1g forecasts")
-    p.add_argument("--relookup", action="store_true", help="re-pick the regional stations (hourly only)")
+    p.add_argument("--relookup", action="store_true", help="re-pick ALL regional stations (hourly only)")
+    p.add_argument("--add-stations", action="store_true",
+                   help="look up only cities missing from the station list, and append them")
     p.add_argument("--extra", action="store_true", help="observed wind/cloud/humidity/rain history")
     p.add_argument("--regional", action="store_true", help="alias of --relookup when no station list exists yet")
     p.add_argument("--since", default="2023-01-01")
@@ -441,6 +516,9 @@ def main() -> None:
         return
     if a.extra:
         fetch_extra(a.since)
+        return
+    if a.add_stations:
+        add_missing_stations(a.since)
         return
     if a.relookup or (a.regional and not REGIONAL_META.exists()):
         lookup_regional(a.since)

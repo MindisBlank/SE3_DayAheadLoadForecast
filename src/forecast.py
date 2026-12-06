@@ -4,9 +4,10 @@ Run every morning by GitHub Actions, before the outcome is known.
 "Tomorrow" is the next calendar day in Swedish local time (23, 24 or 25 hours).
 
 Fallback chain (every run logs which path it took in forecasts/run_log.csv):
-  1. v3 model - v2 plus wind / cloud / humidity / rain, then a bias correction: the forecast
-                is shifted by the median of the model's recent daily errors, halved and
-                capped (model.BIAS_FILTER), not applied on holidays/eves/bridge days
+  1. v4 model - v2 plus wind / cloud / humidity / rain, plus how long a run of days off
+                this day sits in and where in it, then a bias correction: the forecast is
+                shifted by the median of the model's recent daily errors, damped and capped
+                (model.BIAS_FILTER), not applied on holidays/eves/bridge days
   2. v2 model - LightGBM on population-weighted temperature over 9 SE3 cities,
                 using fresh SMHI forecasts (or the newest archived bundle that still
                 covers tomorrow). Needs >= 80 % of the regional weight for every hour.
@@ -33,7 +34,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from features import (LOCAL_TZ, MIN_COVERAGE, DATA_DIR, add_weather_features, calendar_features,
+from features import (LOCAL_TZ, MIN_COVERAGE, DATA_DIR, add_run_shape, add_weather_features,
+                      calendar_features,
                       extra_weather, extra_weather_weights, load_hourly, make_features,
                       regional_obs_hourly, temp_hourly, weighted_from, weighted_temperature)
 from fetch_weather import (REGIONAL_FCST_DIR, fetch_forecast, fetch_regional_forecast,
@@ -245,21 +247,25 @@ def main() -> None:
                     notes.append("v2 skipped: regional temperature has gaps in the target day")
                 else:
                     train_df = make_features(load, weighted_temperature(obs)[0], load.index)
-                    # v3: add the extra weather if it covers every target hour, else stay on v2
+                    # v4: the extra weather if it covers every target hour, plus the
+                    # break-shape calendar pair, which is pure calendar and never missing.
+                    # Without the weather this falls back to v2, as before: v2 + run_shape
+                    # is a combination nothing has measured, so it is not one to invent live.
                     wx_live = live_weather(fc, now)
                     Xw = add_weather_features(X.copy(), wx_live) if wx_live is not None else X
                     train_w = add_weather_features(train_df.copy())
+                    Xw, train_w = add_run_shape(Xw), add_run_shape(train_w)
                     feats = feature_list(train_w)
-                    use_v3 = (wx_live is not None and set(feats) <= set(Xw.columns)
+                    use_v4 = (wx_live is not None and set(feats) <= set(Xw.columns)
                               and not Xw[feats].isna().any().any())
-                    if use_v3:
-                        X, train_df, version = Xw, train_w, VERSIONS["regional+weather"]
+                    if use_v4:
+                        X, train_df, version = Xw, train_w, VERSIONS["regional+weather+runshape"]
                     else:
                         feats, version = FEATURES, VERSIONS["regional"]
                         if wx_live is not None:
-                            notes.append("v3 skipped: extra weather has gaps in the target day")
+                            notes.append("v4 skipped: extra weather has gaps in the target day")
                         elif extra_weather_weights():
-                            notes.append("v3 skipped: extra weather not available")
+                            notes.append("v4 skipped: extra weather not available")
                     rng = fit_predict_all(train_df, X, feats)
                     weather_src, temp_used = src, X["temp_c"]
                     notes.append(f"trained on {len(train_df.dropna(subset=required(feats)))} h "
@@ -284,9 +290,9 @@ def main() -> None:
                     version, weather_src, temp_used = VERSIONS["stockholm"], src, X["temp_c"]
                     notes.append(f"trained on {len(train_df.dropna(subset=required(FEATURES)))} h")
 
-    # ---- bias correction (v3 only)
+    # ---- bias correction (v4 only)
     shift = 0.0
-    if rng is not None and version == VERSIONS["regional+weather"]:
+    if rng is not None and version == VERSIONS["regional+weather+runshape"]:
         day_off = bool(calendar_features(hours)[["is_holiday", "is_eve", "is_bridge"]].to_numpy().any())
         if BIAS_FILTER["skip_days_off"] and day_off:
             notes.append("bias shift not applied: holiday/eve/bridge day")

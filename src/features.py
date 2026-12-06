@@ -25,6 +25,7 @@ import argparse
 from datetime import date, timedelta
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -80,10 +81,17 @@ def temp_hourly(station: str = "98230") -> pd.Series:
 
 
 def regional_meta() -> pd.DataFrame:
+    """The regional station list. `in_composite` says whether a station is averaged into
+    temp_c; files written before that column existed are read as all-in, so the composite
+    is unchanged by the upgrade."""
     f = DATA_DIR / "regional_stations.csv"
     if not f.exists():
         raise SystemExit(f"{f} missing - run: python src/fetch_weather.py --relookup")
-    return pd.read_csv(f, dtype={"id": str})
+    meta = pd.read_csv(f, dtype={"id": str})
+    if "in_composite" not in meta.columns:
+        meta["in_composite"] = 1
+    meta["in_composite"] = meta["in_composite"].fillna(1).astype(int)
+    return meta
 
 
 def regional_obs_hourly() -> pd.DataFrame:
@@ -99,12 +107,24 @@ def regional_obs_hourly() -> pd.DataFrame:
     return pd.DataFrame(cols)
 
 
-def weighted_temperature(temps: pd.DataFrame, min_coverage: float = MIN_COVERAGE) -> tuple[pd.Series, pd.Series]:
-    """Population-weighted temperature over the city columns in `temps`.
+def composite_cities() -> list:
+    """Cities averaged into temp_c. Stations fetched for a gap feature are excluded, so
+    adding one cannot move the composite or dilute its coverage test."""
+    meta = regional_meta()
+    return list(meta.loc[meta["in_composite"] == 1, "city"])
 
-    Returns (temperature, coverage). Coverage is the share of the TOTAL regional weight
-    that had a value that hour; hours below `min_coverage` get NaN temperature."""
-    w_all = regional_meta().set_index("city")["weight"]
+
+def weighted_temperature(temps: pd.DataFrame, min_coverage: float = MIN_COVERAGE) -> tuple[pd.Series, pd.Series]:
+    """Population-weighted temperature over the composite city columns in `temps`.
+
+    Returns (temperature, coverage). Coverage is the share of the total COMPOSITE weight
+    that had a value that hour; hours below `min_coverage` get NaN temperature. Cities
+    marked in_composite=0 are ignored here even if present in `temps`: they are fetched for
+    their own feature, and letting them into the average is exactly what would destroy the
+    information they were added for."""
+    meta = regional_meta().set_index("city")
+    w_all = meta.loc[meta["in_composite"] == 1, "weight"]
+    temps = temps[[c for c in temps.columns if c in w_all.index]]
     w = w_all.reindex(temps.columns).fillna(0.0)
     have = temps.notna().astype(float) * w
     coverage = have.sum(axis=1) / w_all.sum()
@@ -112,6 +132,123 @@ def weighted_temperature(temps: pd.DataFrame, min_coverage: float = MIN_COVERAGE
     temp[coverage < min_coverage] = float("nan")
     temp.name = "temp_c"
     return temp, coverage
+
+
+# Industrisemester: the Swedish industrial shutdown. Measured on this project's own load,
+# ordinary weekdays against the surrounding nine weeks: week 28 is 2.8 % low, weeks 29 to 31
+# are 9.2, 9.8 and 8.4 % low, and weeks 27 and 32 are normal. Roughly 800 MW for three
+# weeks. The model has `doy`, so it can half-learn this, but the shutdown follows ISO weeks
+# and those slide against the calendar by up to six days a year, which smears it.
+INDUSTRISEMESTER_WEEKS = (28, 29, 30, 31)
+
+# Deliberately absent: sportlov and höstlov. The same measurement found no trace of either
+# (weeks 7, 8, 9 came out +3.5, +4.7, -2.4 %, week 44 at -0.3 %). School holidays do not
+# shut down industry or heating, so there is nothing for a feature to find.
+
+
+def _holiday_codes() -> dict:
+    """A stable integer per named holiday, so the model can tell them apart.
+
+    `is_holiday` is one bit covering days that behave nothing alike: Midsommardagen runs
+    14 % below the surrounding weeks and Kristi himmelsfärd runs level with them, a spread
+    of 22 points against 4.8 points of year-to-year noise within a single holiday. The code
+    is assigned alphabetically, not by observed size: ordering them by their measured drop
+    would be fitting the label to the test years.
+    """
+    pub, eves = holidays_se(range(2000, 2051))
+    names = sorted({*pub.values(), *eves.values()})
+    return {n: i + 1 for i, n in enumerate(names)}
+
+
+def add_run_shape(df: pd.DataFrame) -> pd.DataFrame:
+    """How long a run of days off this day sits in, and where in it (v4).
+
+    `is_holiday` is one bit, and it says the same thing about a lone Thursday holiday and
+    about day four of a five-day Christmas break, which do not look alike at all. Giving the
+    model the length of the break and the position within it cut mean absolute error by
+    7.3 MW over 604 test days, p = 0.0003, and cut error on days off from 383 to 309 MW.
+    That is the only change since v3 that is distinguishable from luck: the smallest effect
+    these two test years can confirm is about 4.8 MW, and everything else tried came in
+    under it.
+
+    Pure calendar, so it is known years ahead and can never be missing or late.
+    """
+    index = df.index
+    local = index.tz_convert(LOCAL_TZ)
+    days = pd.Index(local.date)
+    pub, eves = holidays_se(range(local.year.min() - 1, local.year.max() + 2))
+    base = calendar_features(index)
+    bridge = {d for d, b in zip(days, base["is_bridge"].to_numpy()) if b}
+    all_off = set(pub) | set(eves) | bridge
+
+    def is_off(d):
+        return d in all_off or d.weekday() >= 5
+
+    span, pos = {}, {}
+    for d in pd.unique(days):
+        if not is_off(d):
+            span[d], pos[d] = 0, 0
+            continue
+        start = end = d
+        while is_off(start - timedelta(1)):
+            start -= timedelta(1)
+        while is_off(end + timedelta(1)):
+            end += timedelta(1)
+        span[d], pos[d] = (end - start).days + 1, (d - start).days
+    df["cal_run_length"] = [span[d] for d in days]
+    df["cal_run_position"] = [pos[d] for d in days]
+    return df
+
+
+def add_calendar_extra(df: pd.DataFrame) -> pd.DataFrame:
+    """Every candidate calendar feature, for the ablation. The live model takes only the
+    run-shape pair; holiday identity and industrisemester were measured at 2.2 and 1.4 MW,
+    both under what the data can confirm, so they are tested here and not shipped."""
+    index = df.index
+    local = index.tz_convert(LOCAL_TZ)
+    days = pd.Index(local.date)
+    iso = local.isocalendar()
+    week = np.asarray(iso.week if hasattr(iso, "week") else [d.isocalendar()[1] for d in days])
+
+    df["cal_iso_week"] = week
+    df["cal_industrisemester"] = np.isin(week, INDUSTRISEMESTER_WEEKS).astype(int)
+
+    pub, eves = holidays_se(range(local.year.min() - 1, local.year.max() + 2))
+    codes = _holiday_codes()
+    named = {**pub, **eves}
+    df["cal_holiday_id"] = [codes.get(named.get(d, ""), 0) for d in days]
+
+    # How long a run of days off this day sits in, and where in it. A single Thursday
+    # holiday and the fourth day of the Christmas break are both is_holiday=1 today.
+    return add_run_shape(df)
+
+
+def _slug(city: str) -> str:
+    out = city.lower()
+    for a, b in (("å", "a"), ("ä", "a"), ("ö", "o"), ("é", "e")):
+        out = out.replace(a, b)
+    return "".join(ch if ch.isalnum() else "_" for ch in out)
+
+
+def add_gap_features(df: pd.DataFrame, temps: pd.DataFrame) -> pd.DataFrame:
+    """One feature per non-composite station: that station minus the mainland composite.
+
+    Why a gap and not another term in the average. Visby carries more information the nine
+    existing stations lack than any of them carries against the others, 22 % in winter
+    against 14 % for the best of them, because Gotland is an island and the Baltic holds
+    heat into January while the mainland cools. But Gotland is 61k people out of 4.5
+    million, so by population it would get 1.4 % of the average and shift it by about
+    0.05 C. Averaging is what destroys the signal. The difference keeps it: several degrees
+    in winter, and it says whether the sea is holding the zone mild.
+    """
+    spare = [c for c in temps.columns if c not in composite_cities()]
+    if not spare:
+        return df
+    mainland, _ = weighted_temperature(temps)
+    for city in spare:
+        gap = (temps[city] - mainland).sort_index()
+        df[f"tx_gap_{_slug(city)}"] = gap.reindex(df.index)
+    return df
 
 
 EXTRA_VARS = ["wind", "cloud", "humidity", "precip"]
@@ -342,7 +479,8 @@ def add_temp_features(df: pd.DataFrame, temp: pd.Series) -> pd.DataFrame:
 
 
 def build_dataset(temp_source: str = "regional", weather: bool = False,
-                  temp_extra: bool = False) -> pd.DataFrame:
+                  temp_extra: bool = False, gaps: bool = False,
+                  calendar_extra: bool = False, run_shape: bool = False) -> pd.DataFrame:
     y = load_hourly()
     temp = temperature(temp_source)
     df = make_features(y, temp, y.index)
@@ -350,6 +488,12 @@ def build_dataset(temp_source: str = "regional", weather: bool = False,
         df = add_weather_features(df)
     if temp_extra:
         df = add_temp_features(df, temp)
+    if gaps:
+        df = add_gap_features(df, regional_obs_hourly())
+    if calendar_extra:
+        df = add_calendar_extra(df)
+    elif run_shape:
+        df = add_run_shape(df)
     return df
 
 
