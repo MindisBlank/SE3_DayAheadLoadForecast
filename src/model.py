@@ -68,13 +68,25 @@ PARAMS = {
 RANGE = (0.10, 0.90)   # P10 and P90: an 80 % range
 RESID_FOLDS = 4
 
-# v3 bias correction: the lowest-error setting from src/filter_sweep.py, chosen on the two
-# historical test years with the live window held out to check it. The median of the model's
-# last 3 scored days, of which 0.4 is applied, capped at +-150 MW, and not applied on
-# holidays/eves/bridge days. Damping 0.4 is an interior optimum, not a grid edge (0.3 scores
-# 249.6 and 0.5 scores 249.5 against 249.3), and the top twelve settings sit within 0.4 MW
-# of each other - a plateau, so no claim is made that these exact numbers are special.
-BIAS_FILTER = {"half_life": 1, "damping": 0.4, "stat": "median", "cap": 150, "skip_days_off": True}
+# Bias correction, OFF since 7 Dec 2026. Kept in the code because the history explains
+# something the backtest could not.
+#
+# It was chosen properly: a sweep of 1,320 settings on two test years, with a third window
+# held out to check the pick, and it cut pooled error 2.1 %. Live it did the opposite. Over
+# 74 published days it cost 14.2 MW of MAE (p = 0.0021), helping on 8 of them, and the
+# damage grew with the season: +4.5 MW in October, +28.7 in November, +25.5 in December.
+#
+# Why the backtest missed it. The filter assumes bias is a slowly-moving level offset. The
+# selection years are barely biased, about -20 MW, and have no sustained ramp. In an autumn
+# heating ramp the error flips sign with the day-over-day change in load, so a 3-day median
+# of past errors arrives one step behind and pushes the forecast the wrong way. That failure
+# mode is simply not present in the data it was selected on.
+#
+# Set enabled=True to put it back; src/filter_sweep.py re-picks the settings. A re-sweep
+# that includes a ramp in the selection window is the honest way to try again.
+BIAS_FILTER = {"enabled": False,
+               "half_life": 1, "damping": 0.4, "stat": "median", "cap": 150,
+               "skip_days_off": True}
 
 
 def feature_list(df: pd.DataFrame) -> list:
@@ -102,6 +114,8 @@ def required(feats: list) -> list:
 def bias_shift(daily_err: pd.Series, cfg: dict = BIAS_FILTER) -> float:
     """MW to subtract from tomorrow's forecast, from daily mean errors (forecast - actual)
     of days that were already scored. Returns 0 when there is no history yet."""
+    if not cfg.get("enabled", True):
+        return 0.0
     d = daily_err.dropna()
     if d.empty:
         return 0.0

@@ -5,9 +5,8 @@ Run every morning by GitHub Actions, before the outcome is known.
 
 Fallback chain (every run logs which path it took in forecasts/run_log.csv):
   1. v4 model - v2 plus wind / cloud / humidity / rain, plus how long a run of days off
-                this day sits in and where in it, then a bias correction: the forecast is
-                shifted by the median of the model's recent daily errors, damped and capped
-                (model.BIAS_FILTER), not applied on holidays/eves/bridge days
+                this day sits in and where in it. No bias correction: the filter v3 shipped
+                cost 14 MW of MAE over 74 live days and is switched off (model.BIAS_FILTER)
   2. v2 model - LightGBM on population-weighted temperature over 9 SE3 cities,
                 using fresh SMHI forecasts (or the newest archived bundle that still
                 covers tomorrow). Needs >= 80 % of the regional weight for every hour.

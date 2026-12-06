@@ -99,7 +99,9 @@ My first attempt used LightGBM quantile models and held only 52 % of hours. Erro
 
 **Why 48 hours is the shortest lag.** The forecast for day D is made on the morning of D−1, when D−1's evening has not happened. A 24-hour lag would leak data that does not exist yet.
 
-**Bias correction.** Each hour is shifted by the median of the model's last three scored daily errors, damped to 0.4 and capped at ±150 MW, skipped on holidays. The shift applied to each forecast is recorded in `bias_shift_mw` and added back before the next median, so the filter measures the model's bias rather than chasing its own correction.
+**Bias correction: switched off in v4.** It shifted each hour by a damped median of the model's recent daily errors. The sweep that chose it cut pooled backtest error by 2.1 %. Live it did the reverse, costing 14.2 MW of MAE over 74 published days (p = 0.0021) and helping on 8 of them, with the damage growing through the season: +4.5 MW in October, +28.7 in November, +25.5 in December.
+
+The filter assumes bias is a slowly-moving level offset. The years it was selected on are barely biased and contain no sustained heating ramp. In a ramp the error flips sign with the day-over-day change in load, so a 3-day median of past errors arrives a step behind and pushes the forecast the wrong way. The code and the sweep are kept; `BIAS_FILTER["enabled"]` turns it back on, and a re-sweep with a ramp inside the selection window is the honest way to try again. The forecast is now about 90 MW biased low, which is a known open problem rather than a solved one.
 
 ### When a data source is down
 
@@ -121,7 +123,7 @@ A version only goes live after beating the current one on **both** backtest year
 | v2 | 23 Sep 2026 | Temperature = population-weighted mean over 9 SE3 cities |
 | v2 + range | 22 Sep 2026 | 80 % range added, point forecast unchanged |
 | v3 | 14 Oct 2026 | Wind, cloud, humidity, rain, and a self-correcting bias filter |
-| v4 | 7 Dec 2026 | How long a run of days off this day sits in, and where in it |
+| v4 | 7 Dec 2026 | How long a run of days off this day sits in, and where in it. Bias filter switched off |
 
 Four other ideas were tested and rejected: predicting the change from last week, a recent-level feature, weighting recent data more heavily, and a ratio target. All lost to v1 on both years.
 
