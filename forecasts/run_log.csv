@@ -235,3 +235,4 @@ run_utc,target_date,method,note,model_version,before_gate_closure,bias_shift_mw
 2026-12-08T18:06Z,2026-12-09,exists,2026-12-09.csv already published,,,
 2026-12-08T19:43Z,2026-12-09,exists,2026-12-09.csv already published,,,
 2026-12-09T18:20Z,2026-12-10,model,v4 skipped: extra weather has gaps in the target day; trained on 34356 h on 14 features; weather: smhi regional 11 cities (fresh),v2,False,0.0
+2026-12-09T20:36Z,2026-12-10,exists,2026-12-10.csv already published,,,
