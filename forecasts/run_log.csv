@@ -241,3 +241,4 @@ run_utc,target_date,method,note,model_version,before_gate_closure,bias_shift_mw
 2026-12-10T22:24Z,2026-12-11,exists,2026-12-11.csv already published,,,
 2026-12-11T00:34Z,2026-12-12,baseline,load data stale: 3 of 24 target hours lack their 48 h lag (2026-12-10 20:00 to 2026-12-10 22:00 UTC); load ends 2026-12-10 19:00:00+00:00; weather: none,baseline,True,0.0
 2026-12-11T21:20Z,2026-12-12,exists,2026-12-12.csv already published,,,
+2026-12-11T23:16Z,2026-12-13,baseline,load data stale: 4 of 24 target hours lack their 48 h lag (2026-12-11 19:00 to 2026-12-11 22:00 UTC); load ends 2026-12-11 18:00:00+00:00; weather: none,baseline,True,0.0
