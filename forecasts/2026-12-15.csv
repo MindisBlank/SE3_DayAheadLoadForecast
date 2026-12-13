@@ -1,0 +1,25 @@
+time_utc,forecast_mw,p10_mw,p90_mw,baseline_mw,temp_fc_c,method,model_version,bias_shift_mw,issued_utc,before_gate_closure,weather
+2026-12-14 23:00:00+00:00,10632.5,,,10632.5,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 00:00:00+00:00,10603.8,,,10603.8,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 01:00:00+00:00,10718.5,,,10718.5,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 02:00:00+00:00,10881.8,,,10881.8,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 03:00:00+00:00,10886.8,,,10886.8,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 04:00:00+00:00,11087.8,,,11087.8,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 05:00:00+00:00,11767.5,,,11767.5,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 06:00:00+00:00,12612.0,,,12612.0,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 07:00:00+00:00,12657.8,,,12657.8,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 08:00:00+00:00,12682.2,,,12682.2,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 09:00:00+00:00,12494.0,,,12494.0,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 10:00:00+00:00,12391.0,,,12391.0,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 11:00:00+00:00,12397.5,,,12397.5,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 12:00:00+00:00,12398.8,,,12398.8,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 13:00:00+00:00,12431.2,,,12431.2,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 14:00:00+00:00,12695.8,,,12695.8,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 15:00:00+00:00,12803.8,,,12803.8,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 16:00:00+00:00,13072.0,,,13072.0,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 17:00:00+00:00,12925.0,,,12925.0,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 18:00:00+00:00,12772.0,,,12772.0,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 19:00:00+00:00,12644.5,,,12644.5,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 20:00:00+00:00,12533.2,,,12533.2,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 21:00:00+00:00,12243.8,,,12243.8,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
+2026-12-15 22:00:00+00:00,11918.2,,,11918.2,,baseline,baseline,0.0,2026-12-13T23:03Z,True,none
