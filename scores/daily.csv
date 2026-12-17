@@ -85,3 +85,4 @@ date,method,model_version,before_gate_closure,hours,mae_model,mae_baseline,mae_t
 2026-12-13,baseline,baseline,True,24,1838.35,1838.35,233.36,14.65,14.65,1.82,-1838.35,-229.26,,
 2026-12-14,baseline,baseline,True,24,981.62,981.62,352.26,7.64,7.64,2.77,-981.62,101.18,,
 2026-12-15,baseline,baseline,True,24,576.09,576.09,194.25,4.59,4.59,1.52,-370.97,-126.54,,
+2026-12-16,baseline,baseline,True,24,1099.84,1099.84,207.9,9.57,9.57,1.85,1099.84,-25.67,,
