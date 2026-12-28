@@ -290,13 +290,32 @@ def refresh_regional(since: str) -> None:
         print()
 
 
-# Plausible ranges; values outside are dropped (cloud cover carries code values > 100)
+# Plausible ranges; values outside are dropped, after clean_extra() has read the cloud code
 EXTRA_LIMITS = {"wind": (0, 60), "humidity": (0, 100), "precip": (0, 100), "cloud": (0, 100)}
+
+# SMHI reports total cloud cover in percent, plus one code: 113 means the sky is obscured,
+# so the meter found no cloud base (fog, heavy precipitation, blowing snow). It is an
+# approved reading, not a missing one.
+CLOUD_OBSCURED = 113
 
 # SNOW1g field -> our name. Cloud is reported in octas (0-8) and converted to percent,
 # so the forecast matches the observed scale the model was trained on.
 FORECAST_VARS = {"air_temperature": "temp", "wind_speed": "wind", "relative_humidity": "humidity",
                  "precipitation_amount_mean_deterministic": "precip", "cloud_area_fraction": "cloud"}
+
+
+def clean_extra(df: pd.DataFrame, name: str) -> tuple[pd.DataFrame, int]:
+    """Usable readings of one extra variable, and how many out-of-range ones were dropped.
+
+    An obscured sky counts as 100 % cloud. It used to be dropped with the impossible values,
+    which blanked Goteborg (Vinga A) for as long as the fog lasted. Goteborg is 27 % of the
+    cloud weight, so SE3 cloud went blank with it, and v4 fell back to v2 on four days in
+    December 2026 with nothing wrong at SMHI.
+    """
+    if name == "cloud":
+        df = df.assign(value=df["value"].mask(df["value"] == CLOUD_OBSCURED, 100))
+    ok = df["value"].between(*EXTRA_LIMITS[name])
+    return df[ok], int((~ok).sum())
 
 
 def fetch_extra(since: str) -> None:
@@ -312,7 +331,6 @@ def fetch_extra(since: str) -> None:
     print("Cities: " + ", ".join(f"{c} ({w:.0%})" for c, w in zip(meta.city, meta.weight)))
     found = []
     for param, name in EXTRA_PARAMS.items():
-        lo, hi = EXTRA_LIMITS[name]
         print(f"\n=== {name}: SMHI parameter {param} = {titles.get(param, 'UNKNOWN - check this!')}")
         for _, city in meta.iterrows():
             for st in candidate_stations(city["lat"], city["lon"], since, param)[:MAX_CANDIDATES]:
@@ -324,8 +342,7 @@ def fetch_extra(since: str) -> None:
                 except Exception as e:
                     print(f"  {city['city']}: {st['station']} has no parameter {param} ({str(e)[:50]})")
                     continue
-                n_bad = (~df.value.between(lo, hi)).sum()
-                df = df[df.value.between(lo, hi)]
+                df, n_bad = clean_extra(df, name)
                 share = hourly_share(df)
                 if share < 0.8:
                     print(f"  {city['city']}: {st['station']} only {share:.0%} hourly - trying next")
@@ -387,14 +404,13 @@ def refresh_extra(since: str) -> None:
     meta = pd.read_csv(DATA_DIR / "wx_stations.csv", dtype={"id": str})
     param_of = {v: k for k, v in EXTRA_PARAMS.items()}
     for _, r in meta.iterrows():
-        lo, hi = EXTRA_LIMITS[r["variable"]]
         print(f"{r['city']} {r['variable']}:")
         try:
             df = fetch_obs(r["id"], since, param=param_of[r["variable"]])
         except Exception as e:
             print(f"  FAILED ({e}); keeping the cached file")
             continue
-        df = df[df.value.between(lo, hi)]
+        df, _ = clean_extra(df, r["variable"])
         write_obs(df, DATA_DIR / f"wx_{r['variable']}_{r['id']}.csv", r["variable"])
         print()
 

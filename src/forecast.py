@@ -154,6 +154,20 @@ def live_weather(fc: dict, now: pd.Timestamp) -> pd.DataFrame | None:
     return pd.DataFrame({k: v for k, v in out.items() if v is not None})
 
 
+def describe_gaps(X: pd.DataFrame, feats: list) -> str:
+    """Which features the target day lacks, and for which hours.
+
+    The observation files keep filling in after the run, so the log is the only lasting
+    record of what was missing when the forecast was made."""
+    parts = [f"{c} absent" for c in feats if c not in X.columns]
+    for c in (c for c in feats if c in X.columns):
+        blank = X.index[X[c].isna()]
+        if len(blank):
+            parts.append(f"{c} blank for {len(blank)} of {len(X)} h "
+                         f"({blank.min():%Y-%m-%d %H:%M} to {blank.max():%Y-%m-%d %H:%M} UTC)")
+    return " and ".join(parts)
+
+
 def recent_daily_errors(load: pd.Series) -> pd.Series:
     """Mean daily error of the UNCORRECTED model, per published day that is fully observed.
     Read from the forecasts themselves, so it does not depend on whether score.py has run yet.
@@ -260,11 +274,11 @@ def main() -> None:
                     if use_v4:
                         X, train_df, version = Xw, train_w, VERSIONS["regional+weather+runshape"]
                     else:
-                        feats, version = FEATURES, VERSIONS["regional"]
                         if wx_live is not None:
-                            notes.append("v4 skipped: extra weather has gaps in the target day")
+                            notes.append(f"v4 skipped: {describe_gaps(Xw, feats)}")
                         elif extra_weather_weights():
                             notes.append("v4 skipped: extra weather not available")
+                        feats, version = FEATURES, VERSIONS["regional"]
                     rng = fit_predict_all(train_df, X, feats)
                     weather_src, temp_used = src, X["temp_c"]
                     notes.append(f"trained on {len(train_df.dropna(subset=required(feats)))} h "

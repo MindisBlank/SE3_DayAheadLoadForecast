@@ -231,6 +231,10 @@ Things I want to get to, in rough order of how interesting they are. No dates.
 
 ## Incidents
 
+**10, 25, 26 and 27 Dec 2026: v4 fell back to v2 over a cloud code.** SMHI reports cloud cover in percent, plus one code: 113, for a sky hidden by fog, heavy precipitation or blowing snow. The weather fetch kept only values from 0 to 100, so it threw those readings away. Göteborg carries 27 % of the cloud weight, so a long spell of 113 there blanked the 24-hour cloud average and the job dropped to v2, three times during the Christmas break that v4 was built for.
+
+An obscured sky now counts as 100 % cloud, and the run log names the feature and hours that were missing. Replayed with the fix, all four runs pick v4. On the 461 backtest days that could be scored both ways the change is neutral (0.09 MW better, p = 0.91). On 75 days that only became scorable with the fix, v4 was 18 MW ahead of v2, but with p = 0.09 that is a hint, not a result. Those 75 days also rest on an inference: SMHI's archive file for the Göteborg station currently stops in 2010, so its older blank hours were taken to be code 113 because 96 % of the recent ones are. The four published forecasts stay as they were.
+
 **25 Oct 2026: no forecast at all.** The only day since launch with nothing on record. On the autumn clock change the job ran three times and logged "already published" each time, having decided the target day was 25 October rather than the 26th.
 
 `target_hours()` derived tomorrow as local midnight plus `pd.Timedelta(days=1)`, which on a tz-aware timestamp adds an absolute 24 hours. The autumn changeover day is 25 hours long, so midnight plus 24 h is still the same date. The docstring claimed the function handled 23 and 25-hour days, and two of its three lines did. Spring was unaffected, which is why eight months of runs never caught it. Fixed by stepping the calendar date, and verified against every changeover from 2025 to 2027 plus two years of simulated runs: 730 runs, 730 distinct targets, no gaps. Left alone it would have eaten one forecast every autumn, silently, because publishing nothing and already-published look identical in the log.
