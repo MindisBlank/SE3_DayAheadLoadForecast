@@ -291,3 +291,4 @@ run_utc,target_date,method,note,model_version,before_gate_closure,bias_shift_mw
 2026-12-27T11:25Z,2026-12-28,model,trained on 34781 h on 23 features; bias shift +0 MW from 88 scored day(s); weather: smhi regional 11 cities (fresh),v4,False,0.0
 2026-12-27T13:00Z,2026-12-28,exists,2026-12-28.csv already published,,,
 2026-12-27T14:46Z,2026-12-28,exists,2026-12-28.csv already published,,,
+2026-12-28T13:39Z,2026-12-29,model,trained on 34807 h on 23 features; bias shift +0 MW from 89 scored day(s); weather: smhi regional 11 cities (fresh),v4,False,0.0
