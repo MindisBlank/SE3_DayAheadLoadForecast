@@ -3,11 +3,15 @@ name: daily-forecast
 on:
   schedule:
     # Gate closure is 12:00 Swedish time = 10:00 UTC (summer) / 11:00 UTC (winter).
-    # GitHub often starts scheduled jobs hours late, so there are three triggers.
-    # The first run publishes; later ones log "exists" and only refresh the scores.
+    # GitHub often starts scheduled jobs hours late, or drops them, so there are five.
+    # The first run publishes; a later one replaces it only with a better version, and
+    # otherwise logs "exists" and refreshes the scores.
     - cron: "37 4 * * *"
     - cron: "7 6 * * *"
     - cron: "37 7 * * *"
+    - cron: "7 10 * * *"    # by now the load since midnight is in, so v5 is possible
+    - cron: "37 12 * * *"
+
   workflow_dispatch: {}   # "Run workflow" button for manual runs
 
 permissions:
@@ -23,6 +27,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+            ref: main
 
       - uses: actions/setup-python@v5
         with:

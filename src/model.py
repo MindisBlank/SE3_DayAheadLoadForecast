@@ -9,7 +9,8 @@ Usage:
 
 Which features a model uses is decided by the frame it is handed: feature_list() takes the
 14 base features plus any wx_* columns present, so the same code trains v2 and v3.
-The v3 bias correction lives here too (BIAS_FILTER / bias_shift), applied by forecast.py.
+The corrections forecast.py applies on top of the model live here too: the v3 bias filter
+(BIAS_FILTER / bias_shift, switched off) and the v5 morning shift (MORNING / morning_shift).
 
 Forecast range (P10-P90, an 80 % range): built from OUT-OF-SAMPLE errors of the point model.
 The training history is cut into 4 time blocks; for each block the model is trained on the
@@ -43,7 +44,8 @@ TARGET = "load_mw"
 # Model versions: same features and settings, different temperature input.
 # Every published forecast records which one produced it.
 VERSIONS = {"stockholm": "v1", "regional": "v2", "regional+weather": "v3",
-            "regional+weather+runshape": "v4"}
+            "regional+weather+runshape": "v4",
+            "regional+weather+runshape+morning": "v5"}    # v4 plus morning_shift() below
 
 FEATURES = [
     "temp_c", "temp_24h_mean", "hdh",
@@ -88,6 +90,22 @@ BIAS_FILTER = {"enabled": False,
                "half_life": 1, "damping": 0.4, "stat": "median", "cap": 150,
                "skip_days_off": True}
 
+# Morning correction, v5. The newest load the model sees is 48 hours old, but by the time the
+# job runs, from about 11:00 Swedish time, the load since midnight is in. So the model can be
+# told how far off it was this morning, and tomorrow is moved by a fraction k of that error.
+#
+# How it differs from the bias filter above: the filter saw finished days only, so its newest
+# evidence was two days old. That error says almost nothing about tomorrow; this morning's does.
+#
+# Walk-forward on v4, k fitted on the other test year each time: -5.7 MW (2024-25), -4.9 MW
+# (2025-26), -5.2 MW pooled over 461 days (p = 0.020). Autumn 2026, held out: -11.0 MW over
+# 85 days (p = 0.0023). Giving LightGBM the same load as features made it worse, not better.
+# k = 0.25 is the fit on both years (0.253).
+#
+# The cap is a guard against a broken load reading, not a tuned setting: the largest morning
+# error in 612 test days was about 1,250 MW, so nothing measured above was ever capped.
+MORNING = {"k": 0.25, "until_hour": 7, "max_error": 1500}
+
 
 def feature_list(df: pd.DataFrame) -> list:
     """v2 features, plus whatever extra columns the frame carries: wx_ for the weather
@@ -122,6 +140,12 @@ def bias_shift(daily_err: pd.Series, cfg: dict = BIAS_FILTER) -> float:
     window = int(2 * cfg["half_life"]) + 1
     val = d.tail(window).median() if cfg["stat"] == "median" else d.ewm(halflife=cfg["half_life"]).mean().iloc[-1]
     return float(np.clip(val * cfg["damping"], -cfg["cap"], cfg["cap"]))
+
+
+def morning_shift(morning_error: float, cfg: dict = MORNING) -> float:
+    """MW to subtract from tomorrow's forecast, from v4's mean error (forecast - actual)
+    between midnight and 07:00 today."""
+    return float(cfg["k"] * np.clip(morning_error, -cfg["max_error"], cfg["max_error"]))
 
 
 def train(df: pd.DataFrame, feats: list | None = None) -> lgb.Booster:

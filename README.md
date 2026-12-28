@@ -4,7 +4,7 @@ Every morning an unattended job forecasts tomorrow's hourly electricity demand f
 
 **Live page:** https://mindisblank.github.io/SE3_DayAheadLoadForecast/
 
-The commit timestamp on each file in [`forecasts/`](forecasts/) is the proof it was made before the outcome was known. Nothing is edited after the fact, including the days it got badly wrong.
+The commit timestamp on each file in [`forecasts/`](forecasts/) is the proof it was made before the outcome was known. Nothing is edited after the fact, including the days it got badly wrong. A later run may replace a weaker forecast before the day it covers begins, never after; the one it replaced stays in [`forecasts/superseded/`](forecasts/superseded/).
 
 ## Results
 
@@ -91,13 +91,24 @@ My first attempt used LightGBM quantile models and held only 52 % of hours. Erro
 | 1 | `fetch.py --update` | SE3 actual load from ENTSO-E, re-fetching 3 days for late corrections |
 | 2 | `fetch.py --tso` | Svenska kraftnät's own day-ahead forecast, first value seen per hour kept |
 | 3 | `fetch_weather.py` | Observed temperature for 9 cities, plus wind, cloud, humidity and rain |
-| 4 | `forecast.py` | SMHI point forecasts, retrain LightGBM, apply the bias correction, publish |
+| 4 | `forecast.py` | SMHI point forecasts, retrain LightGBM, apply the morning correction, publish or replace |
 | 4b | `significance.py` | Diebold-Mariano on any finished ablation, so a close call is decided rather than eyeballed |
 | 5 | `score.py` | Rebuild `scores/` from every published forecast, write the page data |
 
 **Features.** Population-weighted temperature over 9 SE3 cities, its 24-hour mean, heating degree-hours, load 48 and 168 hours earlier, and Swedish calendar features: hour, weekday, day of year, public holidays, eves like Midsommarafton, bridge days, Christmas. v3 adds wind, cloud cover, humidity, rain and a wind-chill interaction. v4 adds the length of the current run of days off and the position within it.
 
 **Why 48 hours is the shortest lag.** The forecast for day D is made on the morning of D−1, when D−1's evening has not happened. A 24-hour lag would leak data that does not exist yet.
+
+**Morning correction, v5.** Errors last. When the model runs low overnight it is usually low the next day too, and v4 cannot know, because its newest load reading is 48 hours old. By the time the job runs, the load since midnight is in. v5 measures how far off v4 was between midnight and 07:00 and moves tomorrow's forecast by a quarter of that.
+
+| Walk-forward against v4 | Days | Effect on MAE | p |
+|---|---|---|---|
+| Sep 2024 – Aug 2025 | 192 | −5.7 MW | 0.004 |
+| Sep 2025 – Aug 2026 | 269 | −4.9 MW | 0.18 |
+| **both years pooled** | 461 | **−5.2 MW** | **0.020** |
+| Sep – Dec 2026 (held out) | 85 | −11.0 MW | 0.002 |
+
+The fraction was fitted on one year and scored on the other. Handing LightGBM the same load as features was the obvious alternative and it lost, by 2.4 MW with load alone and 6.1 MW with load and temperature. It is not the old bias filter again: that one saw finished days only, so its evidence was two days old.
 
 **Bias correction: switched off in v4.** It shifted each hour by a damped median of the model's recent daily errors. The sweep that chose it cut pooled backtest error by 2.1 %. Live it did the reverse, costing 14.2 MW of MAE over 74 published days (p = 0.0021) and helping on 8 of them, with the damage growing through the season: +4.5 MW in October, +28.7 in November, +25.5 in December.
 
@@ -107,11 +118,20 @@ The filter assumes bias is a slowly-moving level offset. The years it was select
 
 The job never stops because an API is down. It takes the best path available and logs which, in [`forecasts/run_log.csv`](forecasts/run_log.csv):
 
-1. **v4** with fresh SMHI forecasts, or the newest archive that still covers tomorrow. Failed cities drop out and weights renormalise, down to 80 % of total weight.
-2. **v2**, temperature only, if the extra weather has a gap. Same model code, fewer columns. Not v3, and not v2 plus the calendar pair: both are combinations nothing has measured, and inventing one live is not something to do at 04:37 in the morning.
-3. **v1**, Stockholm temperature only.
-4. **baseline**, if no usable weather exists or the load is stale.
-5. **skipped**, if even last week's load is missing.
+1. **v5**, if load up to 07:00 today is in and today's own forecast came from v4 or v5.
+2. **v4** with fresh SMHI forecasts, or the newest archive that still covers tomorrow. Failed cities drop out and weights renormalise, down to 80 % of total weight.
+3. **v2**, temperature only, if the extra weather has a gap. Same model code, fewer columns. Not v3, and not v2 plus the calendar pair: both are combinations nothing has measured, and inventing one live is not something to do at 04:37 in the morning.
+4. **v1**, Stockholm temperature only.
+5. **baseline**, if no usable weather exists or the load is stale.
+6. **skipped**, if even last week's load is missing.
+
+The job runs several times a day, and a later run may do better than an earlier one. It may replace what is published, under rules that leave no room for picking winners:
+
+- Only with a version higher on that list, never with a second try at the same one.
+- Only before the day it covers has begun.
+- A model forecast issued before gate closure is never replaced by one issued after it. A baseline always may be.
+
+The replaced file moves unchanged to `forecasts/superseded/`, and the new file, the run log and the live page all say what it replaced.
 
 ## Model versions
 
@@ -124,6 +144,7 @@ A version only goes live after beating the current one on **both** backtest year
 | v2 + range | 22 Sep 2026 | 80 % range added, point forecast unchanged |
 | v3 | 14 Oct 2026 | Wind, cloud, humidity, rain, and a self-correcting bias filter |
 | v4 | 7 Dec 2026 | How long a run of days off this day sits in, and where in it. Bias filter switched off |
+| v5 | 29 Dec 2026 | v4 moved by a quarter of its own error since midnight. Later runs may replace a weaker forecast |
 
 Four other ideas were tested and rejected: predicting the change from last week, a recent-level feature, weighting recent data more heavily, and a ratio target. All lost to v1 on both years.
 
@@ -231,11 +252,15 @@ Things I want to get to, in rough order of how interesting they are. No dates.
 
 ## Incidents
 
+**12 to 17 Dec 2026: six baseline days in a row, and 2 Dec with nothing at all.** GitHub started the first job of the day anywhere from 23:03 to 01:23 UTC, before ENTSO-E had the previous evening's load. Two to four target hours lacked their 48-hour lag, so the job published the baseline as designed. Later runs that day had the data, saw a file already there, logged "exists" and left it. 3 December went the same way. On 1 December the only run came at 23:03 UTC, already past midnight in Sweden, so it forecast the 3rd and nothing was ever published for the 2nd.
+
+The fallback was right and the refusal to improve on it was not. A later run can now replace a weaker forecast, under the rules [above](#when-a-data-source-is-down). Replayed on the data each run really had, every one of the six days ends on a model forecast, and so would 17 November and 3 December. 27 October would not: its load was still missing in every later run. Two more triggers a day make another 2 December less likely, though GitHub can still be late. The published baselines stay on the record.
+
 **10, 25, 26 and 27 Dec 2026: v4 fell back to v2 over a cloud code.** SMHI reports cloud cover in percent, plus one code: 113, for a sky hidden by fog, heavy precipitation or blowing snow. The weather fetch kept only values from 0 to 100, so it threw those readings away. Göteborg carries 27 % of the cloud weight, so a long spell of 113 there blanked the 24-hour cloud average and the job dropped to v2, three times during the Christmas break that v4 was built for.
 
 An obscured sky now counts as 100 % cloud, and the run log names the feature and hours that were missing. Replayed with the fix, all four runs pick v4. On the 461 backtest days that could be scored both ways the change is neutral (0.09 MW better, p = 0.91). On 75 days that only became scorable with the fix, v4 was 18 MW ahead of v2, but with p = 0.09 that is a hint, not a result. Those 75 days also rest on an inference: SMHI's archive file for the Göteborg station currently stops in 2010, so its older blank hours were taken to be code 113 because 96 % of the recent ones are. The four published forecasts stay as they were.
 
-**25 Oct 2026: no forecast at all.** The only day since launch with nothing on record. On the autumn clock change the job ran three times and logged "already published" each time, having decided the target day was 25 October rather than the 26th.
+**25 Oct 2026: no forecast at all.** On the autumn clock change the job ran three times and logged "already published" each time, having decided the target day was 25 October rather than the 26th.
 
 `target_hours()` derived tomorrow as local midnight plus `pd.Timedelta(days=1)`, which on a tz-aware timestamp adds an absolute 24 hours. The autumn changeover day is 25 hours long, so midnight plus 24 h is still the same date. The docstring claimed the function handled 23 and 25-hour days, and two of its three lines did. Spring was unaffected, which is why eight months of runs never caught it. Fixed by stepping the calendar date, and verified against every changeover from 2025 to 2027 plus two years of simulated runs: 730 runs, 730 distinct targets, no gaps. Left alone it would have eaten one forecast every autumn, silently, because publishing nothing and already-published look identical in the log.
 
@@ -270,7 +295,7 @@ python src/forecast.py --dry-run                          # tomorrow's forecast,
 ```
 src/                 fetch, features, baseline, model, forecast, score
                      experiment*, filter_sweep: offline studies, never touch forecasts/
-forecasts/           one file per day, plus run_log.csv
+forecasts/           one file per day, plus run_log.csv; superseded/ keeps replaced files
 scores/              forecast vs actual vs baseline vs TSO, rebuilt daily
 data/                load, weather, TSO forecast archive, station lists
 docs/                the GitHub Pages site

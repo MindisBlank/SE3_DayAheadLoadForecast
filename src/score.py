@@ -1,7 +1,9 @@
 """Score every published forecast against what actually happened.
 
-Rebuilt from scratch on every run from the immutable files in forecasts/, so the
-scores can always be reproduced and a crashed run never leaves a half-written table.
+Rebuilt from scratch on every run from the files in forecasts/, so the scores can always
+be reproduced and a crashed run never leaves a half-written table. What is scored is the
+forecast that stood when the day began. One that a later run replaced before then is kept
+in forecasts/superseded/ and is not scored; the `replaces` column says when that happened.
 
 Two references are scored alongside the model:
     seasonal naive   same hour last week. A floor: it says whether the model does anything.
@@ -54,6 +56,7 @@ def write_site_data(fc: pd.DataFrame, daily: pd.DataFrame) -> None:
             "mae_model_all": round(float(daily.mae_model.mean()), 1),
             "mae_baseline_all": round(float(daily.mae_baseline.mean()), 1),
             "fallback_days": int((daily.method != "model").sum()),
+            "replaced_days": int(daily.replaces.notna().sum()),
             "current_version": str(fc.sort_values("target_date")["model_version"].iloc[-1]),
         })
         # Svenska kraftnat, over the days their forecast covers in full. Scored on the SAME
@@ -93,7 +96,7 @@ def write_site_data(fc: pd.DataFrame, daily: pd.DataFrame) -> None:
         }
 
     log = FCST_DIR / "run_log.csv"
-    runs = pd.read_csv(log).tail(10).iloc[::-1] if log.exists() else pd.DataFrame()
+    runs = pd.read_csv(log).tail(15).iloc[::-1] if log.exists() else pd.DataFrame()
 
     DOCS_DIR.mkdir(exist_ok=True)
     payload = {
@@ -122,6 +125,8 @@ def main() -> None:
     fc["model_version"] = fc["model_version"].fillna(fc["method"].map({"model": "v1", "baseline": "baseline"}))
     if "before_gate_closure" not in fc:
         fc["before_gate_closure"] = pd.NA
+    if "replaces" not in fc:                # replacing began with v5
+        fc["replaces"] = pd.NA
     for c in ("p10_mw", "p90_mw"):          # the 80 % range started later than the forecasts
         if c not in fc:
             fc[c] = float("nan")
@@ -165,10 +170,11 @@ def main() -> None:
             "range_coverage": (((x.actual_mw >= x.p10_mw) & (x.actual_mw <= x.p90_mw)).mean() * 100
                                if x.p10_mw.notna().all() else float("nan")),
             "range_width": (x.p90_mw - x.p10_mw).mean() if x.p10_mw.notna().all() else float("nan"),
+            "replaces": x["replaces"].iloc[0],
         })
     cols = ["date", "method", "model_version", "before_gate_closure", "hours", "mae_model", "mae_baseline",
             "mae_tso", "mape_model", "mape_baseline", "mape_tso", "bias_model", "bias_tso",
-            "range_coverage", "range_width"]
+            "range_coverage", "range_width", "replaces"]
     daily = pd.DataFrame(rows, columns=cols).round(2)
     daily.to_csv(SCORE_DIR / "daily.csv", index=False)
 

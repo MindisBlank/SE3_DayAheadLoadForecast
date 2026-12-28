@@ -1,25 +1,33 @@
 """Publish tomorrow's hourly SE3 load forecast to forecasts/<date>.csv.
 
-Run every morning by GitHub Actions, before the outcome is known.
+Run several times a day by GitHub Actions, before the outcome is known.
 "Tomorrow" is the next calendar day in Swedish local time (23, 24 or 25 hours).
 
 Fallback chain (every run logs which path it took in forecasts/run_log.csv):
-  1. v4 model - v2 plus wind / cloud / humidity / rain, plus how long a run of days off
+  1. v5 model - v4, moved by a quarter of its own mean error since midnight (model.MORNING).
+                Needs load up to 07:00 today, so a run from about 11:00 Swedish time, and a
+                v4 or v5 forecast published for today to measure the error of.
+  2. v4 model - v2 plus wind / cloud / humidity / rain, plus how long a run of days off
                 this day sits in and where in it. No bias correction: the filter v3 shipped
                 cost 14 MW of MAE over 74 live days and is switched off (model.BIAS_FILTER)
-  2. v2 model - LightGBM on population-weighted temperature over 9 SE3 cities,
+  3. v2 model - LightGBM on population-weighted temperature over 11 SE3 cities,
                 using fresh SMHI forecasts (or the newest archived bundle that still
                 covers tomorrow). Needs >= 80 % of the regional weight for every hour.
-  3. v1 model - LightGBM on Stockholm temperature only (the original model)
-  4. baseline - same hour last week, if no usable weather forecast or the 48 h lag is stale
-  5. skipped  - not even last week's load is available; nothing is published
+  4. v1 model - LightGBM on Stockholm temperature only (the original model)
+  5. baseline - same hour last week, if no usable weather forecast or the 48 h lag is stale
+  6. skipped  - not even last week's load is available; nothing is published
 
 Each forecast records `model_version` and `before_gate_closure` (issued before 12:00
 Swedish time on the day before, when the day-ahead market closes). Model forecasts also
 carry an 80 % range: p10_mw and p90_mw (quantile models, see model.py).
 
-A forecast file is never overwritten: it is the public record of what was predicted
-before the fact. Re-running on the same day logs "exists" and does nothing.
+A later run may replace a forecast, under rules that leave no room for picking winners:
+  - only with a version higher up the chain, never with a second try at the same one
+  - only before the day it covers has begun, since the target is always tomorrow
+  - a model forecast issued before gate closure is never replaced by one issued after it;
+    a baseline always may be
+The file it replaces is kept unchanged in forecasts/superseded/, and the new file, the run
+log and the Pages site all say what was replaced. Any other re-run logs "exists".
 
 Usage:
     python src/forecast.py
@@ -28,6 +36,7 @@ Usage:
 """
 import argparse
 import json
+import shutil
 from datetime import timedelta
 from pathlib import Path
 
@@ -39,13 +48,18 @@ from features import (LOCAL_TZ, MIN_COVERAGE, DATA_DIR, add_run_shape, add_weath
                       regional_obs_hourly, temp_hourly, weighted_from, weighted_temperature)
 from fetch_weather import (REGIONAL_FCST_DIR, fetch_forecast, fetch_regional_forecast,
                            load_regional_forecast, parse_forecast)
-from model import (BIAS_FILTER, FEATURES, VERSIONS, bias_shift, feature_list, fit_predict_all,
-                   required)
+from model import (BIAS_FILTER, FEATURES, MORNING, VERSIONS, bias_shift, feature_list,
+                   fit_predict_all, morning_shift, required)
 
 ROOT = Path(__file__).resolve().parent.parent
 FCST_DIR = ROOT / "forecasts"
+SUPERSEDED_DIR = FCST_DIR / "superseded"     # a subfolder, so scoring never picks it up
 WEATHER_ARCHIVE = DATA_DIR / "smhi_forecast"
 LOG = FCST_DIR / "run_log.csv"
+
+V4 = VERSIONS["regional+weather+runshape"]
+V5 = VERSIONS["regional+weather+runshape+morning"]
+RANK = ["baseline", *VERSIONS.values()]      # weakest first: baseline, v1, ... v5
 
 
 # ------------------------------------------------------------------ time helpers
@@ -168,14 +182,68 @@ def describe_gaps(X: pd.DataFrame, feats: list) -> str:
     return " and ".join(parts)
 
 
+# ------------------------------------------------------------------ replacing a forecast
+def standing_forecast(path: Path, now: pd.Timestamp) -> dict | None:
+    """The forecast already published for this day, or None. One issued after `now` is
+    ignored, which only happens when --now replays a past moment."""
+    if not path.exists():
+        return None
+    row = pd.read_csv(path, nrows=1).iloc[0]
+    if pd.Timestamp(row["issued_utc"]) > now:
+        return None
+    return {"version": str(row["model_version"]), "issued": str(row["issued_utc"]),
+            "on_time": str(row["before_gate_closure"]) == "True"}
+
+
+def why_keep(old: dict, new_version: str, on_time: bool) -> str | None:
+    """Why the published forecast stays, or None if `new_version` may replace it."""
+    if RANK.index(new_version) <= RANK.index(old["version"]):
+        return f"nothing better than {old['version']} available"
+    if old["version"] != "baseline" and old["on_time"] and not on_time:
+        return "issued before gate closure, so a later one may not replace it"
+    return None
+
+
+def uncorrected(d: pd.DataFrame) -> pd.Series:
+    """A published forecast with every shift applied to it added back: the model's own word.
+    Each correction must be sized on that. Sized on corrected forecasts, it would chase its
+    own tail."""
+    raw = d["forecast_mw"]
+    for c in ("bias_shift_mw", "morning_shift_mw"):
+        if c in d:
+            raw = raw + d[c].fillna(0.0)
+    return raw
+
+
+def morning_error(load: pd.Series, now: pd.Timestamp) -> tuple[float | None, str]:
+    """v4's mean error (forecast - actual) from midnight to 07:00 today, or (None, reason).
+
+    Only a v4 or v5 forecast for today counts. The correction was measured on v4's own error;
+    what v2 got wrong this morning says little about what v4 will get wrong tomorrow."""
+    today = now.tz_convert(LOCAL_TZ).date()
+    hours = pd.date_range(pd.Timestamp(today, tz=LOCAL_TZ),
+                          pd.Timestamp(f"{today} {MORNING['until_hour']:02d}:00", tz=LOCAL_TZ),
+                          freq="h", inclusive="left").tz_convert("UTC")
+    f = FCST_DIR / f"{today}.csv"
+    if not f.exists():
+        return None, "no forecast was published for today"
+    d = pd.read_csv(f, parse_dates=["time_utc"], index_col="time_utc")
+    version = str(d["model_version"].iloc[0]) if "model_version" in d else "v1"
+    if version not in (V4, V5):
+        return None, f"today's forecast is {version}, so v4's error this morning is unknown"
+    actual = load.reindex(hours)
+    if actual.isna().any():
+        return None, f"load since midnight is not in yet, it ends {load.index.max():%Y-%m-%d %H:%M} UTC"
+    return float((uncorrected(d).reindex(hours) - actual).mean()), ""
+
+
 def recent_daily_errors(load: pd.Series) -> pd.Series:
     """Mean daily error of the UNCORRECTED model, per published day that is fully observed.
     Read from the forecasts themselves, so it does not depend on whether score.py has run yet.
 
-    Any shift already applied is added back (`bias_shift_mw` is recorded in every file). That
-    matters: the filter is meant to estimate the model's own bias. Feeding it the error of an
-    already-corrected forecast would make it chase its own tail - with damping 0.5 it would
-    settle at a third of the bias instead of the half that the sweep measured."""
+    Any shift already applied is added back first, see uncorrected(). That matters: the filter
+    is meant to estimate the model's own bias. With damping 0.5, fed its own corrected
+    forecasts, it would settle at a third of the bias instead of the half the sweep measured."""
     rows = {}
     for f in sorted(FCST_DIR.glob("*.csv")):
         if f.name == "run_log.csv":
@@ -186,8 +254,7 @@ def recent_daily_errors(load: pd.Series) -> pd.Series:
         actual = load.reindex(d.index)
         if actual.isna().any():            # day not finished (or not settled) yet
             continue
-        raw = d["forecast_mw"] + (d["bias_shift_mw"] if "bias_shift_mw" in d else 0.0)
-        rows[pd.Timestamp(f.stem).date()] = float((raw - actual).mean())
+        rows[pd.Timestamp(f.stem).date()] = float((uncorrected(d) - actual).mean())
     return pd.Series(rows, dtype=float).sort_index()
 
 
@@ -219,13 +286,24 @@ def main() -> None:
     on_time = bool(now < gate_closure(date))
     run = {"run_utc": now.strftime("%Y-%m-%dT%H:%MZ"), "target_date": date}
 
-    if out.exists() and not a.dry_run:
-        log_run({**run, "method": "exists", "note": f"{out.name} already published"}, a.dry_run)
-        return
+    if now >= hours[0]:
+        raise SystemExit(f"{date} has already begun; a forecast for it would not be a forecast")
 
     # Only use data that existed at `now` (matters for --now tests; a no-op live)
     load = load_hourly()
     load = load[load.index < now]
+    morning, no_morning = morning_error(load, now)
+
+    # Already published? Stop here unless this run could end up with something better.
+    standing = standing_forecast(out, now)
+    if standing and not a.dry_run:
+        keep = why_keep(standing, V4 if morning is None else V5, on_time)
+        if keep:
+            why = f"; v5 not possible: {no_morning}" if standing["version"] == V4 and no_morning else ""
+            log_run({**run, "method": "exists",
+                     "note": f"{out.name} already published ({standing['version']}, issued "
+                             f"{standing['issued']}); {keep}{why}"}, a.dry_run)
+            return
     baseline = load.shift(168, freq="h").reindex(hours)
     if baseline.isna().any():
         log_run({**run, "method": "skipped", "model_version": "none", "before_gate_closure": on_time,
@@ -305,7 +383,7 @@ def main() -> None:
 
     # ---- bias correction (v4 only)
     shift = 0.0
-    if rng is not None and version == VERSIONS["regional+weather+runshape"]:
+    if rng is not None and version == V4:
         day_off = bool(calendar_features(hours)[["is_holiday", "is_eve", "is_bridge"]].to_numpy().any())
         if BIAS_FILTER["skip_days_off"] and day_off:
             notes.append("bias shift not applied: holiday/eve/bridge day")
@@ -316,11 +394,37 @@ def main() -> None:
             for c in ("forecast_mw", "p10_mw", "p90_mw"):
                 rng[c] = rng[c] - shift
 
+    # ---- v5: move v4 by a fraction of its own error this morning
+    moved = 0.0
+    if rng is not None and version == V4:
+        if morning is None:
+            notes.append(f"v5 skipped: {no_morning}")
+        else:
+            moved, version = morning_shift(morning), V5
+            notes.append(f"morning shift {-moved:+.0f} MW: v4 ran {morning:+.0f} MW off since midnight")
+            for c in ("forecast_mw", "p10_mw", "p90_mw"):
+                rng[c] = rng[c] - moved
+
     # ---- 3. baseline
     method = "model" if rng is not None else "baseline"
     if rng is None:   # baseline has no range: last week's value comes with no uncertainty estimate
         rng = pd.DataFrame({"forecast_mw": baseline, "p10_mw": float("nan"), "p90_mw": float("nan")}, index=hours)
         version = "baseline"
+
+    # ---- does it earn the place of what is already published?
+    replaces = ""
+    if standing:
+        keep = why_keep(standing, version, on_time)
+        if keep and not a.dry_run:
+            log_run({**run, "method": "exists",
+                     "note": "; ".join([f"{out.name} already published ({standing['version']}, issued "
+                                        f"{standing['issued']}); {keep}: this run reached {version}"]
+                                       + notes)}, a.dry_run)
+            return
+        replaces = f"{standing['version']} issued {standing['issued']}"
+        print(f"{'Would keep' if keep else 'Replaces'} {replaces}{': ' + keep if keep else ''}")
+        if not keep:
+            notes.insert(0, f"replaced {replaces}")
 
     result = pd.DataFrame({
         "forecast_mw": rng["forecast_mw"].round(1),
@@ -331,8 +435,10 @@ def main() -> None:
         "method": method,
         "model_version": version,
         "bias_shift_mw": round(shift, 1),
+        "morning_shift_mw": round(moved, 1),
         "issued_utc": run["run_utc"],
         "before_gate_closure": on_time,
+        "replaces": replaces,
         "weather": weather_src,
     }, index=hours.rename("time_utc"))
 
@@ -341,10 +447,15 @@ def main() -> None:
           f"{'before' if on_time else 'AFTER'} gate closure ({gate_closure(date):%H:%M} UTC)")
     if not a.dry_run:
         FCST_DIR.mkdir(exist_ok=True)
+        if standing:             # keep the old file first, so no crash can lose it
+            SUPERSEDED_DIR.mkdir(exist_ok=True)
+            stamp = standing["issued"].replace("-", "").replace(":", "")
+            shutil.copyfile(out, SUPERSEDED_DIR / f"{date}_issued_{stamp}.csv")
         result.to_csv(out)
         print(f"Saved {out}")
     log_run({**run, "method": method, "model_version": version, "before_gate_closure": on_time,
-             "bias_shift_mw": round(shift, 1),
+             "bias_shift_mw": round(shift, 1), "morning_shift_mw": round(moved, 1),
+             "replaced": replaces,
              "note": "; ".join(notes + [f"weather: {weather_src}"])}, a.dry_run)
 
 
